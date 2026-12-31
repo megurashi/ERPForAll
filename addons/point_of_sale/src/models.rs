@@ -319,8 +319,6 @@ pub struct PosSession {
     pub employee_id: Option<RecId>,
     #[field(char, string = "Active Employee")]
     pub active_employee_name: Option<Arc<str>>,
-    #[field(text, string = "Opening Note")]
-    pub opening_note: Option<Arc<str>>,
     #[field(datetime, required = true)]
     pub starts_at: Option<DateTime>,
     #[field(datetime, required = true)]

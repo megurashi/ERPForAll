@@ -36,8 +36,9 @@ jobs:
         run: |
           mkdir -p "${{ runner.temp }}/cargo/registry" "${{ runner.temp }}/cargo/git" "${{ runner.temp }}/target" "${{ runner.temp }}/out"
 
-      - name: Cache Cargo registry & release build artifacts
-        uses: actions/cache@v4
+      - name: Restore Cargo registry & release build cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ runner.temp }}/cargo/registry/index
@@ -46,8 +47,9 @@ jobs:
             ${{ runner.temp }}/target/release/deps
             ${{ runner.temp }}/target/release/build
             ${{ runner.temp }}/target/release/.fingerprint
-          key: slt-trixie-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: slt-trixie-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.run_id }}
           restore-keys: |
+            slt-trixie-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
             slt-trixie-cargo-
 
       - name: Build binary and human-ui inside Debian 13 (trixie-slim)
@@ -104,6 +106,19 @@ jobs:
               (cd /out && sha256sum erp-slt-linux-x86_64.tar.gz > checksums.sha256)
               ls -lh /out/erp-slt-linux-x86_64.tar.gz /out/checksums.sha256
             '
+
+      - name: Save Cargo build cache (even on failure for fast retries)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/cargo/registry/index
+            ${{ runner.temp }}/cargo/registry/cache
+            ${{ runner.temp }}/cargo/git/db
+            ${{ runner.temp }}/target/release/deps
+            ${{ runner.temp }}/target/release/build
+            ${{ runner.temp }}/target/release/.fingerprint
+          key: slt-trixie-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ github.run_id }}
 
       - name: Publish GitHub Release
         env:
