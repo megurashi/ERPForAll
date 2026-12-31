@@ -25,6 +25,8 @@ erp-addon-promotion.workspace = true
 erp-addon-membership.workspace = true
 erp-addon-point_of_sale.workspace = true
 erp-addon-pos_restaurant.workspace = true
+erp-addon-sultan_pos_wallet.workspace = true
+erp-addon-sultan_extensions.workspace = true
 erp-addon-sale_crm.workspace = true
 erp-addon-trade_history_migration.workspace = true
 erp-addon-mail = { workspace = true }

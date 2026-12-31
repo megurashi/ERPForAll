@@ -77,6 +77,22 @@
             <page name="payment_methods" string="Payment methods">
               <field name="payment_method_ids" readonly="1" nolabel="1" />
             </page>
+            <page name="employees_and_printer" string="Employees &amp; Printer">
+              <group>
+                <group string="Employee Login">
+                  <field name="module_pos_hr" />
+                  <field name="cash_control" />
+                  <field name="basic_employee_ids" widget="many2many_tags" />
+                  <field name="advanced_employee_ids" widget="many2many_tags" />
+                </group>
+                <group string="Receipt Printer">
+                  <field name="printer_profile" />
+                  <field name="printer_width_mm" />
+                  <field name="printer_transport" />
+                  <field name="printer_bridge_url" />
+                </group>
+              </group>
+            </page>
           </notebook>
         </sheet>
       </form>
@@ -129,6 +145,7 @@
               <field name="config_id" />
               <field name="cashier_id" />
               <field name="employee_id" />
+              <field name="active_employee_name" readonly="1" />
             </group>
             <group string="Schedule">
               <field name="starts_at" />
@@ -225,6 +242,8 @@
               <field name="late_review" invisible="not late_review" />
               <field name="business_date" />
               <field name="session_id" />
+              <field name="employee_id" />
+              <field name="employee_name" />
               <field name="partner_id" />
               <field name="member_id" />
             </group>
@@ -660,5 +679,60 @@
     <field name="view_mode">list,form</field>
     <field name="view_id" ref="order_list" />
     <field name="domain">[('state','=','review')]</field>
+  </record>
+  <record id="pos_category_list" model="ir.ui.view">
+    <field name="name">pos.category.list</field>
+    <field name="model">pos.category</field>
+    <field name="arch" type="xml">
+      <list string="POS Categories">
+        <field name="sequence" />
+        <field name="name" />
+        <field name="parent_id" />
+        <field name="active" />
+      </list>
+    </field>
+  </record>
+  <record id="pos_category_form" model="ir.ui.view">
+    <field name="name">pos.category.form</field>
+    <field name="model">pos.category</field>
+    <field name="arch" type="xml">
+      <form string="POS Category">
+        <sheet>
+          <group>
+            <group>
+              <field name="name" />
+              <field name="parent_id" />
+              <field name="sequence" />
+            </group>
+            <group>
+              <field name="company_id" />
+              <field name="active" />
+            </group>
+          </group>
+          <notebook>
+            <page name="subcategories" string="Subcategories">
+              <field name="child_ids" readonly="1" />
+            </page>
+          </notebook>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="pos_category_window" model="ir.actions.act_window">
+    <field name="group_ids" eval="[(4, ref('point_of_sale.group_manager'), 0)]"/>
+    <field name="name">POS Categories</field>
+    <field name="res_model">pos.category</field>
+    <field name="view_mode">list,form</field>
+    <field name="view_id" ref="pos_category_list" />
+  </record>
+  <record id="product_template_form_pos_category" model="ir.ui.view">
+    <field name="name">product.template.form.pos.category</field>
+    <field name="model">product.template</field>
+    <field name="inherit_id" ref="product.product_template_form_view" />
+    <field name="arch" type="xml">
+      <xpath expr="//field[@name='categ_id']" position="after">
+        <field name="pos_categ_ids" widget="many2many_tags" />
+      </xpath>
+    </field>
   </record>
 </erp>

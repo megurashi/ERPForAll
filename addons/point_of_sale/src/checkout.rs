@@ -40,6 +40,17 @@ async fn receipt_result(r: &Records, tx: &mut Transaction) -> Result<J> {
         let code: String = voucher.call(tx, "_pos_issued_code_v1", (name,)).await?;
         result["issued_voucher"] = json!({"id":id,"code":code});
     }
+    if r.env()
+        .registry()
+        .model("res.partner")
+        .is_some_and(|m| m.field("wallet_balance").is_some())
+        && let Cell::Id(pid) = r.cell(tx, "partner_id").await?
+    {
+        let partner = r.env().sudo(true).records("res.partner")?.browse([pid])?;
+        if let Cell::Decimal(bal) = partner.cell(tx, "wallet_balance").await? {
+            result["remaining_wallet_balance"] = json!(bal.normalize().to_string());
+        }
+    }
     Ok(result)
 }
 fn fingerprint(j: &J) -> String {
@@ -198,11 +209,27 @@ async fn record(
     let company = relation(s.cell(tx, "company_id").await?)?;
     let sid = s.int()?;
     let name = format!("POS/{company}/{sid}/{key}");
+    let emp_cell = s.cell(tx, "employee_id").await?;
+    let emp_name_cell = match s.cell(tx, "active_employee_name").await? {
+        Cell::Str(v) if !v.trim().is_empty() => Cell::Str(v),
+        _ => match emp_cell {
+            Cell::Id(eid) => {
+                let emp = s.env().sudo(true).records("hr.employee")?.browse([eid])?;
+                match emp.cell(tx, "name").await? {
+                    Cell::Str(v) if !v.trim().is_empty() => Cell::Str(v),
+                    _ => Cell::Null,
+                }
+            }
+            _ => Cell::Null,
+        },
+    };
     let mut v = RawVals::new()
         .set_cell("name", Cell::Str(name.into()))
         .set_cell("key", Cell::Str(key.into()))
         .set_cell("company_id", Cell::Id(company))
         .set_cell("session_id", Cell::Id(sid))
+        .set_cell("employee_id", emp_cell)
+        .set_cell("employee_name", emp_name_cell)
         .set_cell("currency_id", s.cell(tx, "currency_id").await?)
         .set_cell(
             "partner_id",
@@ -251,6 +278,594 @@ async fn record(
     save_lines(tx, &r, array(&q["lines"], 512)?, status == "refund").await?;
     Ok(r.with_env(s.env().clone()))
 }
+struct WalletWhatsappNotice<'a> {
+    company_id: i64,
+    source_id: i64,
+    tx_type: &'a str,
+    amount: Decimal,
+    balance: Decimal,
+    currency: &'a str,
+    note: &'a str,
+    env_mode: &'a str,
+    dev_wa_phone: Option<&'a str>,
+    bypass_pin: bool,
+}
+
+fn normalize_wa_digits(raw: &str) -> Option<String> {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 7 {
+        return None;
+    }
+    if digits.starts_with("62") {
+        Some(digits)
+    } else if let Some(rest) = digits.strip_prefix('0') {
+        Some(format!("62{rest}"))
+    } else {
+        Some(format!("62{digits}"))
+    }
+}
+
+async fn queue_wallet_whatsapp(
+    tx: &mut Transaction,
+    svc: &Env,
+    partner: &Records,
+    notice: WalletWhatsappNotice<'_>,
+) -> Result<()> {
+    let reg = svc.registry();
+    if reg.model("sultan.whatsapp.log").is_none() {
+        return Ok(());
+    }
+    let is_dev = notice.env_mode == "development";
+    let customer_name = match partner.cell(tx, "name").await? {
+        Cell::Str(s) => s.to_string(),
+        _ => "Pelanggan".to_owned(),
+    };
+    let customer_phone = match partner.cell(tx, "phone").await? {
+        Cell::Str(s) => normalize_wa_digits(&s),
+        _ => None,
+    };
+    let (target_phone, status) = if is_dev {
+        if let Some(dev_norm) = notice.dev_wa_phone.and_then(normalize_wa_digits) {
+            (dev_norm, "queued")
+        } else {
+            let log_phone = customer_phone.unwrap_or_else(|| "0000000".to_owned());
+            (log_phone, "skipped_dev")
+        }
+    } else {
+        let Some(norm) = customer_phone else {
+            return Ok(());
+        };
+        (norm, "queued")
+    };
+    let label = if notice.tx_type == "Credit" {
+        if notice.note.is_empty() {
+            "Top Up Saldo"
+        } else {
+            notice.note
+        }
+    } else if notice.note.is_empty() {
+        "Pembayaran Kasir"
+    } else {
+        notice.note
+    };
+    let prefix = match (is_dev, notice.bypass_pin) {
+        (true, true) => "[MODE UJI COBA / DEV - BYPASS PIN] ",
+        (true, false) => "[MODE UJI COBA / DEV] ",
+        (false, true) => "[BYPASS PIN] ",
+        (false, false) => "",
+    };
+    let suffix = if is_dev {
+        " (Transaksi pengujian, bukan transaksi live)"
+    } else {
+        ""
+    };
+    let msg = format!(
+        "{prefix}Halo {customer_name}, transaksi {label} sebesar {} {} berhasil. Saldo saat ini: {} {}.{suffix}",
+        notice.currency, notice.amount, notice.currency, notice.balance
+    );
+    let mut vals = RawVals::new()
+        .set_cell("phone", Cell::Str(target_phone.into()))
+        .set_cell("message", Cell::Str(msg.into()))
+        .set_cell("status", Cell::Str(status.into()))
+        .set_cell("company_id", Cell::Id(notice.company_id));
+    if let Some(m) = reg.model("sultan.whatsapp.log") {
+        if m.field("message_type").is_some() {
+            vals = vals.set_cell("message_type", Cell::Str("wallet".into()));
+        }
+        if m.field("source_model").is_some() {
+            vals = vals.set_cell("source_model", Cell::Str("pos.order".into()));
+        }
+        if m.field("source_id").is_some() {
+            let sid = i32::try_from(notice.source_id)
+                .map_err(|_| Error::validation("POS order ID exceeds integer range."))?;
+            vals = vals.set_cell("source_id", Cell::Int(sid));
+        }
+        if m.field("attempts").is_some() {
+            vals = vals.set_cell("attempts", Cell::Int(0));
+        }
+    }
+    svc.records("sultan.whatsapp.log")?
+        .create(tx, vec![vals])
+        .await?;
+    Ok(())
+}
+
+async fn settle_sultan_wallet(
+    tx: &mut Transaction,
+    s: &Records,
+    cfg: &Records,
+    r: &Records,
+    cart: &J,
+    q: &J,
+    refund: bool,
+) -> Result<()> {
+    let env = s.env();
+    let reg = env.registry();
+    if reg.model("wallet.transaction").is_none() {
+        return Ok(());
+    }
+    let svc = env.sudo(true);
+    let order_name = text(r.cell(tx, "name").await?)?;
+    let company_id = relation(s.cell(tx, "company_id").await?)?;
+    let currency_name = s
+        .related(tx, "currency_id")
+        .await?
+        .cell(tx, "name")
+        .await
+        .ok()
+        .and_then(|c| match c {
+            Cell::Str(v) => Some(v.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "IDR".to_owned());
+    let partner_id = match r.cell(tx, "partner_id").await? {
+        Cell::Id(id) => Some(id),
+        _ => None,
+    };
+
+    // 1. Wallet payment tenders (requires customer & PIN on payment)
+    let pm_has_wallet = reg
+        .model("pos.payment.method")
+        .is_some_and(|m| m.field("is_wallet_journal").is_some());
+    let mut wallet_paid = Decimal::ZERO;
+    if pm_has_wallet {
+        for p in array(&cart["payments"], 16)? {
+            let method = pricing::method(env, tx, cfg.int()?, id(&p["method_id"])?).await?;
+            if method.cell(tx, "is_wallet_journal").await? == Cell::Bool(true) {
+                wallet_paid = add(wallet_paid, positive(&p["amount"])?)?;
+            }
+        }
+    }
+
+    // 2. Top-up recharge products (`is_wallet_recharge` or `cfg.deposit_product_id`)
+    let dep_product_id = if reg
+        .model("pos.config")
+        .is_some_and(|m| m.field("deposit_product_id").is_some())
+    {
+        match cfg.cell(tx, "deposit_product_id").await? {
+            Cell::Id(id) => Some(id),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let pt_has_recharge = reg
+        .model("product.template")
+        .is_some_and(|m| m.field("is_wallet_recharge").is_some());
+    let mut recharge_amt = Decimal::ZERO;
+    let mut recharge_names = Vec::new();
+    for l in array(&q["lines"], 512)? {
+        let pid = id(&l["product_id"])?;
+        let mut is_recharge = dep_product_id == Some(pid);
+        if !is_recharge && pt_has_recharge {
+            let prod = svc.records("product.product")?.browse([pid])?;
+            if let Cell::Id(tid) = prod.cell(tx, "product_tmpl_id").await? {
+                let tmpl = svc.records("product.template")?.browse([tid])?;
+                is_recharge = tmpl.cell(tx, "is_wallet_recharge").await? == Cell::Bool(true);
+            }
+        }
+        if is_recharge {
+            let line_amt = decimal(&l["unit_price"])? * decimal(&l["qty"])?;
+            recharge_amt = add(recharge_amt, line_amt.max(Decimal::ZERO))?;
+            if let Some(n) = l["name"].as_str() {
+                recharge_names.push(n.to_owned());
+            }
+        }
+    }
+
+    if wallet_paid.is_zero() && recharge_amt.is_zero() && (refund || partner_id.is_none()) {
+        return Ok(());
+    }
+
+    let mut order_flags = RawVals::new();
+    let mut balance = Decimal::ZERO;
+    let partner = if let Some(pid) = partner_id {
+        let p = svc.records("res.partner")?.browse([pid])?;
+        balance = match p.cell(tx, "wallet_balance").await? {
+            Cell::Decimal(d) => d,
+            _ => Decimal::ZERO,
+        };
+        Some(p)
+    } else {
+        None
+    };
+
+    if wallet_paid > Decimal::ZERO {
+        let Some(p) = &partner else {
+            return Err(invalid("Select a customer to pay with Wallet."));
+        };
+        if !refund {
+            let bypass_pin = reg
+                .model("pos.config")
+                .is_some_and(|m| m.field("its_bypass_wallet_pin").is_some())
+                && cfg.cell(tx, "its_bypass_wallet_pin").await? == Cell::Bool(true);
+            if !bypass_pin {
+                let given_pin = cart["wallet_pin"].as_str().unwrap_or("").trim();
+                if given_pin.is_empty() {
+                    return Err(Error::user("Invalid or missing customer wallet PIN."));
+                }
+                let wt = svc.records("wallet.transaction")?;
+                let _: Value = wt
+                    .call(tx, "verify_pin_v1", (p.int()?, given_pin.to_owned()))
+                    .await?;
+            }
+            if balance < wallet_paid {
+                return Err(Error::user("Insufficient customer wallet balance."));
+            }
+            balance = balance
+                .checked_sub(wallet_paid)
+                .ok_or_else(|| Error::validation("Wallet balance arithmetic overflow."))?;
+            svc.records("wallet.transaction")?
+                .create(
+                    tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("tx_type", Cell::Str("Debit".into()))
+                            .set_cell("customer_id", Cell::Id(p.int()?))
+                            .set_cell("pos_order", Cell::Str(order_name.clone().into()))
+                            .set_cell("amount", Cell::Decimal(wallet_paid))
+                            .set_cell("signed_amount", Cell::Decimal(-wallet_paid))
+                            .set_cell("description", Cell::Str("Wallet Payment".into()))
+                            .set_cell("company_id", Cell::Id(company_id))
+                            .set_cell("currency", Cell::Str(currency_name.clone().into()))
+                            .set_cell("is_backend", Cell::Bool(false))
+                            .set_cell("is_pos_topup", Cell::Bool(false)),
+                    ],
+                )
+                .await?;
+        } else {
+            balance = balance
+                .checked_add(wallet_paid)
+                .ok_or_else(|| Error::validation("Wallet balance arithmetic overflow."))?;
+            svc.records("wallet.transaction")?
+                .create(
+                    tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("tx_type", Cell::Str("Credit".into()))
+                            .set_cell("customer_id", Cell::Id(p.int()?))
+                            .set_cell("pos_order", Cell::Str(order_name.clone().into()))
+                            .set_cell("amount", Cell::Decimal(wallet_paid))
+                            .set_cell("signed_amount", Cell::Decimal(wallet_paid))
+                            .set_cell("description", Cell::Str("Wallet Payment (Refund)".into()))
+                            .set_cell("company_id", Cell::Id(company_id))
+                            .set_cell("currency", Cell::Str(currency_name.clone().into()))
+                            .set_cell("is_backend", Cell::Bool(false))
+                            .set_cell("is_pos_topup", Cell::Bool(false)),
+                    ],
+                )
+                .await?;
+        }
+        p.write(
+            tx,
+            RawVals::new().set_cell("wallet_balance", Cell::Decimal(balance)),
+        )
+        .await?;
+        let bypass_pin_active = reg
+            .model("pos.config")
+            .is_some_and(|spec| spec.field("its_bypass_wallet_pin").is_some())
+            && cfg.cell(tx, "its_bypass_wallet_pin").await? == Cell::Bool(true);
+        let env_mode = if reg
+            .model("pos.config")
+            .is_some_and(|spec| spec.field("its_env_mode").is_some())
+        {
+            match cfg.cell(tx, "its_env_mode").await? {
+                Cell::Str(s) if s.as_ref() == "development" => "development".to_owned(),
+                _ => "production".to_owned(),
+            }
+        } else {
+            "production".to_owned()
+        };
+        let dev_wa_phone = if reg
+            .model("pos.config")
+            .is_some_and(|spec| spec.field("its_dev_wa_phone").is_some())
+        {
+            match cfg.cell(tx, "its_dev_wa_phone").await? {
+                Cell::Str(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let note = if refund {
+            "Pengembalian Pembayaran Kasir"
+        } else {
+            "Pembayaran Kasir"
+        };
+        let tx_kind = if refund { "Credit" } else { "Debit" };
+        queue_wallet_whatsapp(
+            tx,
+            &svc,
+            p,
+            WalletWhatsappNotice {
+                company_id,
+                source_id: r.int()?,
+                tx_type: tx_kind,
+                amount: wallet_paid,
+                balance,
+                currency: &currency_name,
+                note,
+                env_mode: &env_mode,
+                dev_wa_phone: dev_wa_phone.as_deref(),
+                bypass_pin: !refund && bypass_pin_active,
+            },
+        )
+        .await?;
+        order_flags.insert("is_wallet_deducted".into(), Cell::Bool(true));
+    }
+
+    if recharge_amt > Decimal::ZERO {
+        let Some(p) = &partner else {
+            return Err(invalid(
+                "Select a customer to purchase a wallet top-up product.",
+            ));
+        };
+        let label = if recharge_names.is_empty() {
+            "POS Top Up".to_owned()
+        } else {
+            let prefix = if refund {
+                "POS Top Up Refund"
+            } else {
+                "POS Top Up"
+            };
+            format!("{prefix}: [{}]", recharge_names.join(", "))
+        };
+        let (tx_type, signed) = if refund {
+            if balance < recharge_amt {
+                return Err(Error::user(
+                    "Insufficient customer wallet balance to refund top-up.",
+                ));
+            }
+            balance = balance
+                .checked_sub(recharge_amt)
+                .ok_or_else(|| Error::validation("Wallet balance arithmetic overflow."))?;
+            ("Debit", -recharge_amt)
+        } else {
+            balance = balance
+                .checked_add(recharge_amt)
+                .ok_or_else(|| Error::validation("Wallet balance arithmetic overflow."))?;
+            ("Credit", recharge_amt)
+        };
+        svc.records("wallet.transaction")?
+            .create(
+                tx,
+                vec![
+                    RawVals::new()
+                        .set_cell("tx_type", Cell::Str(tx_type.into()))
+                        .set_cell("customer_id", Cell::Id(p.int()?))
+                        .set_cell("pos_order", Cell::Str(order_name.clone().into()))
+                        .set_cell("amount", Cell::Decimal(recharge_amt))
+                        .set_cell("signed_amount", Cell::Decimal(signed))
+                        .set_cell("description", Cell::Str(label.into()))
+                        .set_cell("company_id", Cell::Id(company_id))
+                        .set_cell("currency", Cell::Str(currency_name.clone().into()))
+                        .set_cell("is_backend", Cell::Bool(false))
+                        .set_cell("is_pos_topup", Cell::Bool(true)),
+                ],
+            )
+            .await?;
+        p.write(
+            tx,
+            RawVals::new().set_cell("wallet_balance", Cell::Decimal(balance)),
+        )
+        .await?;
+        let env_mode = if reg
+            .model("pos.config")
+            .is_some_and(|spec| spec.field("its_env_mode").is_some())
+        {
+            match cfg.cell(tx, "its_env_mode").await? {
+                Cell::Str(s) if s.as_ref() == "development" => "development".to_owned(),
+                _ => "production".to_owned(),
+            }
+        } else {
+            "production".to_owned()
+        };
+        let dev_wa_phone = if reg
+            .model("pos.config")
+            .is_some_and(|spec| spec.field("its_dev_wa_phone").is_some())
+        {
+            match cfg.cell(tx, "its_dev_wa_phone").await? {
+                Cell::Str(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let note = if refund {
+            "Refund Top Up Saldo"
+        } else {
+            "Top Up Saldo"
+        };
+        queue_wallet_whatsapp(
+            tx,
+            &svc,
+            p,
+            WalletWhatsappNotice {
+                company_id,
+                source_id: r.int()?,
+                tx_type,
+                amount: recharge_amt,
+                balance,
+                currency: &currency_name,
+                note,
+                env_mode: &env_mode,
+                dev_wa_phone: dev_wa_phone.as_deref(),
+                bypass_pin: false,
+            },
+        )
+        .await?;
+        order_flags.insert("is_wallet_recharged".into(), Cell::Bool(true));
+    }
+
+    // 3. Monthly configurable cashback promo rule (`sultan.wallet.cashback.rule`)
+    if !refund
+        && let Some(p) = &partner
+        && reg.model("sultan.wallet.cashback.rule").is_some()
+    {
+        let order_total = decimal(&q["total"])?;
+        let base_eligible = (order_total - recharge_amt).max(Decimal::ZERO);
+        let bdate = match r.cell(tx, "business_date").await? {
+            Cell::Date(d) => d.to_string(),
+            _ => String::new(),
+        };
+        let rules = svc
+            .records("sultan.wallet.cashback.rule")?
+            .search(
+                tx,
+                &(Domain::condition("company_id", Operator::Eq, company_id)?
+                    & Domain::condition("active", Operator::Eq, true)?),
+            )
+            .await?;
+        let mut total_cashback = Decimal::ZERO;
+        for rule in rules.iter() {
+            if let Cell::Id(rcfg) = rule.cell(tx, "pos_config_id").await?
+                && rcfg != cfg.int()?
+            {
+                continue;
+            }
+            let ds = match rule.cell(tx, "date_start").await? {
+                Cell::Date(d) => Some(d.to_string()),
+                Cell::Str(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                _ => None,
+            };
+            let de = match rule.cell(tx, "date_end").await? {
+                Cell::Date(d) => Some(d.to_string()),
+                Cell::Str(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                _ => None,
+            };
+            let (Some(ds), Some(de)) = (ds, de) else {
+                continue;
+            };
+            if bdate.is_empty() || bdate < ds || bdate > de {
+                continue;
+            }
+            let excl_wallet = rule.cell(tx, "exclude_wallet_payment").await? == Cell::Bool(true);
+            let eligible = if excl_wallet && wallet_paid > Decimal::ZERO {
+                Decimal::ZERO
+            } else {
+                base_eligible
+            };
+            let min_spend = match rule.cell(tx, "min_spend").await? {
+                Cell::Decimal(d) => d,
+                _ => Decimal::ZERO,
+            };
+            let pct = match rule.cell(tx, "cashback_percent").await? {
+                Cell::Decimal(d) => d,
+                _ => Decimal::ZERO,
+            };
+            let cap = match rule.cell(tx, "max_cashback").await? {
+                Cell::Decimal(d) => d,
+                _ => Decimal::ZERO,
+            };
+            if eligible > Decimal::ZERO && eligible >= min_spend && pct > Decimal::ZERO {
+                let raw = (eligible * pct / Decimal::from(100)).floor();
+                let cb = if cap > Decimal::ZERO && raw > cap {
+                    cap
+                } else {
+                    raw
+                };
+                total_cashback = add(total_cashback, cb)?;
+            }
+        }
+        if total_cashback > Decimal::ZERO {
+            balance = balance
+                .checked_add(total_cashback)
+                .ok_or_else(|| Error::validation("Wallet balance arithmetic overflow."))?;
+            svc.records("wallet.transaction")?
+                .create(
+                    tx,
+                    vec![
+                        RawVals::new()
+                            .set_cell("tx_type", Cell::Str("Credit".into()))
+                            .set_cell("customer_id", Cell::Id(p.int()?))
+                            .set_cell("pos_order", Cell::Str(order_name.clone().into()))
+                            .set_cell("amount", Cell::Decimal(total_cashback))
+                            .set_cell("signed_amount", Cell::Decimal(total_cashback))
+                            .set_cell(
+                                "description",
+                                Cell::Str(format!("Cashback Promo - {order_name}").into()),
+                            )
+                            .set_cell("company_id", Cell::Id(company_id))
+                            .set_cell("currency", Cell::Str(currency_name.clone().into()))
+                            .set_cell("is_backend", Cell::Bool(false))
+                            .set_cell("is_pos_topup", Cell::Bool(false)),
+                    ],
+                )
+                .await?;
+            p.write(
+                tx,
+                RawVals::new().set_cell("wallet_balance", Cell::Decimal(balance)),
+            )
+            .await?;
+            let env_mode = if reg
+                .model("pos.config")
+                .is_some_and(|spec| spec.field("its_env_mode").is_some())
+            {
+                match cfg.cell(tx, "its_env_mode").await? {
+                    Cell::Str(s) if s.as_ref() == "development" => "development".to_owned(),
+                    _ => "production".to_owned(),
+                }
+            } else {
+                "production".to_owned()
+            };
+            let dev_wa_phone = if reg
+                .model("pos.config")
+                .is_some_and(|spec| spec.field("its_dev_wa_phone").is_some())
+            {
+                match cfg.cell(tx, "its_dev_wa_phone").await? {
+                    Cell::Str(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            queue_wallet_whatsapp(
+                tx,
+                &svc,
+                p,
+                WalletWhatsappNotice {
+                    company_id,
+                    source_id: r.int()?,
+                    tx_type: "Credit",
+                    amount: total_cashback,
+                    balance,
+                    currency: &currency_name,
+                    note: "Cashback Promo",
+                    env_mode: &env_mode,
+                    dev_wa_phone: dev_wa_phone.as_deref(),
+                    bypass_pin: false,
+                },
+            )
+            .await?;
+        }
+    }
+
+    if !order_flags.is_empty() {
+        r.sudo(true).write(tx, order_flags).await?;
+    }
+    Ok(())
+}
+
 async fn settle(
     tx: &mut Transaction,
     s: &Records,
@@ -329,6 +944,7 @@ async fn settle(
         );
     }
     r.sudo(true).write(tx, write).await?;
+    settle_sultan_wallet(tx, s, &cfg, r, cart, q, refund).await?;
     let field = if refund { "refunds" } else { "sales" };
     let n = add(amount(s.cell(tx, field).await?)?, decimal(&q["total"])?)?;
     s.sudo(true)
@@ -499,6 +1115,30 @@ impl PosOrder {
         display["currency_id"] = json!(relation(r.cell(tx, "currency_id").await?)?);
         display["signed_total"] = json!(amount(r.cell(tx, "total").await?)?.to_string());
         display["change"] = json!(amount(r.cell(tx, "change").await?)?.to_string());
+        let emp_id = match r.cell(tx, "employee_id").await? {
+            Cell::Id(eid) => Some(eid),
+            _ => None,
+        };
+        let emp_name = match r.cell(tx, "employee_name").await? {
+            Cell::Str(s) if !s.trim().is_empty() => Some(s.to_string()),
+            _ => None,
+        };
+        display["employee_id"] = json!(emp_id);
+        display["employee_name"] = json!(emp_name);
+        let partner_name = match r.cell(tx, "partner_id").await? {
+            Cell::Id(_) => match r.related(tx, "partner_id").await?.cell(tx, "name").await? {
+                Cell::Str(s) if !s.trim().is_empty() => Some(s.to_string()),
+                _ => None,
+            },
+            _ => None,
+        };
+        display["partner_name"] = json!(partner_name);
+        let created_at = match r.cell(tx, "create_date").await? {
+            Cell::DateTime(dt) => Some(dt.to_string()),
+            Cell::Str(s) if !s.trim().is_empty() => Some(s.to_string()),
+            _ => None,
+        };
+        display["created_at"] = json!(created_at);
         let mut tenders = Vec::new();
         for payment in r.related(tx, "payment_ids").await?.iter() {
             tenders.push(json!({"method_id":relation(payment.cell(tx,"method_id").await?)?,"amount":amount(payment.cell(tx,"amount").await?)?.to_string()}));
@@ -610,6 +1250,7 @@ async fn refund(orig: &Records, tx: &mut Transaction, mut cart: J) -> Result<J> 
         .records("pos.session")?
         .browse([id(&cart["session_id"])?])?;
     session_env(&s, tx, false).await?;
+    crate::operations::require_advanced_employee_for_returns(&s, tx).await?;
     if orig.cell(tx, "company_id").await? != s.cell(tx, "company_id").await? {
         return Err(invalid("Process a refund within the original company."));
     }

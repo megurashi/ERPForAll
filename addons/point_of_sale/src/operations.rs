@@ -1,7 +1,223 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use crate::{checkout, finance, models::*, pricing, wire::*};
 use erp_sdk::prelude::*;
-use erp_sdk::{Context, Operation, SearchOptions, serde_json::Value as J};
+use erp_sdk::{
+    Context, Operation, SearchOptions,
+    serde_json::{Value as J, json},
+};
+use std::collections::BTreeSet;
+
+fn id_list(cell: Cell) -> Vec<i64> {
+    match cell {
+        Cell::Ids(ids) => ids.iter().map(|r| r.get()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Clone)]
+struct AuthorizedEmployee {
+    id: i64,
+    name: String,
+    role: &'static str,
+    pin_hash: Option<String>,
+}
+
+async fn authorized_employees(
+    cfg: &Records,
+    tx: &mut Transaction,
+) -> Result<Vec<AuthorizedEmployee>> {
+    let env = cfg.env().sudo(true);
+    let company = relation(cfg.cell(tx, "company_id").await?)?;
+    let basic_ids = id_list(cfg.cell(tx, "basic_employee_ids").await?);
+    let adv_ids = id_list(cfg.cell(tx, "advanced_employee_ids").await?);
+    let basic_set: BTreeSet<i64> = basic_ids.into_iter().collect();
+    let adv_set: BTreeSet<i64> = adv_ids.into_iter().collect();
+
+    let employees = env.records("hr.employee")?;
+    let mut rows = Vec::new();
+    if basic_set.is_empty() && adv_set.is_empty() {
+        let found = employees
+            .search_with(
+                tx,
+                &(Domain::field("company_id")?.eq(company) & Domain::field("active")?.eq(true)),
+                &SearchOptions::new().order("name asc, id asc"),
+            )
+            .await?;
+        for emp in found.iter() {
+            let id = emp.int()?;
+            let name = text(emp.cell(tx, "name").await?)?;
+            let pin_hash = match emp.cell(tx, "pin").await? {
+                Cell::Str(s) if !s.trim().is_empty() => Some(s.to_string()),
+                _ => None,
+            };
+            rows.push(AuthorizedEmployee {
+                id,
+                name,
+                role: "advanced",
+                pin_hash,
+            });
+        }
+    } else {
+        let all_ids: Vec<i64> = basic_set.union(&adv_set).copied().collect();
+        let found = employees.browse(all_ids)?;
+        for emp in found.iter() {
+            if emp.cell(tx, "active").await? != Cell::Bool(true)
+                || emp.cell(tx, "company_id").await? != Cell::Id(company)
+            {
+                continue;
+            }
+            let id = emp.int()?;
+            let name = text(emp.cell(tx, "name").await?)?;
+            let role = if adv_set.contains(&id) {
+                "advanced"
+            } else {
+                "basic"
+            };
+            let pin_hash = match emp.cell(tx, "pin").await? {
+                Cell::Str(s) if !s.trim().is_empty() => Some(s.to_string()),
+                _ => None,
+            };
+            rows.push(AuthorizedEmployee {
+                id,
+                name,
+                role,
+                pin_hash,
+            });
+        }
+        rows.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    }
+    Ok(rows)
+}
+
+async fn authenticate_pos_employee(
+    cfg: &Records,
+    tx: &mut Transaction,
+    employee_id: Option<i64>,
+    employee_pin: Option<&str>,
+) -> Result<Option<AuthorizedEmployee>> {
+    if cfg.cell(tx, "module_pos_hr").await? != Cell::Bool(true) {
+        return Ok(None);
+    }
+    let pin = employee_pin.map(str::trim).unwrap_or("");
+    if pin.is_empty() {
+        return Err(Error::access("Enter a valid employee PIN."));
+    }
+    let list = authorized_employees(cfg, tx).await?;
+    let matches: Vec<AuthorizedEmployee> = list
+        .into_iter()
+        .filter(|emp| {
+            emp.pin_hash.as_deref().is_some_and(|hash| {
+                erp_addon_hr::employee::verify_employee_pin(Some(hash), pin).is_ok()
+            })
+        })
+        .collect();
+    if matches.is_empty() {
+        return Err(Error::access("Invalid employee PIN."));
+    }
+    if let Some(eid) = employee_id {
+        if let Some(found) = matches.into_iter().find(|emp| emp.id == eid) {
+            return Ok(Some(found));
+        }
+        return Err(Error::access(
+            "Invalid employee PIN for the selected cashier.",
+        ));
+    }
+    if matches.len() == 1 {
+        return Ok(Some(
+            matches.into_iter().next().unwrap_or_else(|| unreachable!()),
+        ));
+    }
+    Err(Error::validation(
+        "Multiple employees share this PIN. Select your name and try again.",
+    ))
+}
+
+async fn m2o_pair(row: &Records, tx: &mut Transaction, field: &str) -> Result<J> {
+    let rel = row.sudo(true).related(tx, field).await?;
+    if rel.is_empty() {
+        return Ok(J::Null);
+    }
+    let name = match rel.cell(tx, "name").await? {
+        Cell::Str(s) => s.to_string(),
+        _ => format!("#{}", rel.int()?),
+    };
+    Ok(json!([rel.int()?, name]))
+}
+
+async fn opt_text(row: &Records, tx: &mut Transaction, field: &str) -> Result<String> {
+    match row.cell(tx, field).await? {
+        Cell::Str(s) => Ok(s.to_string()),
+        _ => Ok(String::new()),
+    }
+}
+
+async fn opt_datetime(row: &Records, tx: &mut Transaction, field: &str) -> Result<String> {
+    match row.cell(tx, field).await? {
+        Cell::DateTime(dt) => Ok(dt.to_string()),
+        _ => Ok(String::new()),
+    }
+}
+
+async fn opt_decimal_str(row: &Records, tx: &mut Transaction, field: &str) -> Result<String> {
+    match row.cell(tx, field).await? {
+        Cell::Decimal(d) => Ok(d.normalize().to_string()),
+        _ => Ok("0".to_owned()),
+    }
+}
+
+async fn session_payload(
+    s: &Records,
+    tx: &mut Transaction,
+    employee_role: Option<&str>,
+) -> Result<J> {
+    let earlier_ids: Vec<i64> = id_list(s.cell(tx, "earlier_entry_ids").await?);
+    Ok(json!({
+        "id": s.int()?,
+        "name": text(s.cell(tx, "name").await?)?,
+        "config_id": m2o_pair(s, tx, "config_id").await?,
+        "company_id": m2o_pair(s, tx, "company_id").await?,
+        "cashier_id": m2o_pair(s, tx, "cashier_id").await?,
+        "employee_id": m2o_pair(s, tx, "employee_id").await?,
+        "active_employee_name": opt_text(s, tx, "active_employee_name").await?,
+        "currency_id": m2o_pair(s, tx, "currency_id").await?,
+        "state": text(s.cell(tx, "state").await?)?,
+        "starts_at": opt_datetime(s, tx, "starts_at").await?,
+        "ends_at": opt_datetime(s, tx, "ends_at").await?,
+        "opening_cash": opt_decimal_str(s, tx, "opening_cash").await?,
+        "expected_opening": opt_decimal_str(s, tx, "expected_opening").await?,
+        "opening_note": opt_text(s, tx, "opening_note").await?,
+        "counted_cash": opt_decimal_str(s, tx, "counted_cash").await?,
+        "expected_cash": opt_decimal_str(s, tx, "expected_cash").await?,
+        "cash_difference": opt_decimal_str(s, tx, "cash_difference").await?,
+        "sales": opt_decimal_str(s, tx, "sales").await?,
+        "refunds": opt_decimal_str(s, tx, "refunds").await?,
+        "closing_note": opt_text(s, tx, "closing_note").await?,
+        "closing_journal_id": m2o_pair(s, tx, "closing_journal_id").await?,
+        "earlier_entry_ids": earlier_ids,
+        "employee_role": employee_role,
+    }))
+}
+
+pub(crate) async fn require_advanced_employee_for_returns(
+    s: &Records,
+    tx: &mut Transaction,
+) -> Result<()> {
+    let cfg = s.sudo(true).related(tx, "config_id").await?;
+    if cfg.cell(tx, "module_pos_hr").await? != Cell::Bool(true) {
+        return Ok(());
+    }
+    if let Cell::Id(eid) = s.cell(tx, "employee_id").await? {
+        let employees = authorized_employees(&cfg, tx).await?;
+        if let Some(emp) = employees.into_iter().find(|item| item.id == eid)
+            && emp.role == "basic"
+        {
+            return Err(Error::access(
+                "Advanced cashier or manager role is required for returns and refunds.",
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub(crate) async fn business_date(row: &Records, tx: &mut Transaction) -> Result<Date> {
     let company = row.related(tx, "company_id").await?;
@@ -74,7 +290,16 @@ pub(crate) async fn session_env(s: &Records, tx: &mut Transaction, manager: bool
         && s.cell(tx, "cashier_id").await? != Cell::Id(env.uid())
         && !tx.has_group(&env, "point_of_sale.group_manager").await?
     {
-        return Err(Error::access("This shift belongs to a different cashier."));
+        let hr_enabled = s
+            .sudo(true)
+            .related(tx, "config_id")
+            .await?
+            .cell(tx, "module_pos_hr")
+            .await?
+            == Cell::Bool(true);
+        if !hr_enabled {
+            return Err(Error::access("This shift belongs to a different cashier."));
+        }
     }
     Ok(env)
 }
@@ -86,10 +311,35 @@ pub(crate) async fn check_employee_assignment(
     cashier: i64,
 ) -> Result<()> {
     if let Cell::Id(id) = session.cell(tx, "employee_id").await? {
-        let employee = session.env().records("hr.employee")?.browse([id])?;
-        if employee.cell(tx, "company_id").await? != Cell::Id(company)
-            || employee.cell(tx, "user_id").await? != Cell::Id(cashier)
-        {
+        let config = session.sudo(true).related(tx, "config_id").await?;
+        let hr_enabled = config.cell(tx, "module_pos_hr").await? == Cell::Bool(true);
+        let employee = session
+            .env()
+            .sudo(true)
+            .records("hr.employee")?
+            .browse([id])?;
+        if employee.cell(tx, "company_id").await? != Cell::Id(company) {
+            return Err(invalid(if hr_enabled {
+                "The employee must belong to the register company."
+            } else {
+                "The employee must be linked to the scheduled cashier and company."
+            }));
+        }
+        if hr_enabled {
+            if employee.cell(tx, "active").await? != Cell::Bool(true) {
+                return Err(invalid("The assigned POS employee is archived."));
+            }
+            let basic = id_list(config.cell(tx, "basic_employee_ids").await?);
+            let advanced = id_list(config.cell(tx, "advanced_employee_ids").await?);
+            if (!basic.is_empty() || !advanced.is_empty())
+                && !basic.contains(&id)
+                && !advanced.contains(&id)
+            {
+                return Err(invalid(
+                    "The employee is not authorized on this POS register.",
+                ));
+            }
+        } else if employee.cell(tx, "user_id").await? != Cell::Id(cashier) {
             return Err(invalid(
                 "The employee must be linked to the scheduled cashier and company.",
             ));
@@ -145,6 +395,190 @@ impl PosConfig {
         Ok(response(
             erp_sdk::serde_json::json!({"type":"ir.actions.act_window","name":"Schedule shift","target":"new","res_model":"pos.session","views":[[false,"form"]],"context":{"default_config_id":c.int()?}}),
         ))
+    }
+    #[method]
+    #[rpc(effect=read)]
+    async fn pos_employees_v1(this: &RecordSet<PosConfig>, tx: &mut Transaction) -> Result<Value> {
+        let c = this.ensure_one()?.as_records();
+        let env = scope(c, tx, false).await?;
+        let c = c.with_env(env);
+        let list = authorized_employees(&c, tx).await?;
+        let payload: Vec<J> = list
+            .into_iter()
+            .map(|emp| {
+                json!({
+                    "id": emp.id,
+                    "name": emp.name,
+                    "role": emp.role,
+                    "has_pin": emp.pin_hash.is_some(),
+                })
+            })
+            .collect();
+        Ok(response(J::Array(payload)))
+    }
+    #[method]
+    #[rpc(effect=read)]
+    async fn resolve_employee_pin_v1(
+        this: &RecordSet<PosConfig>,
+        tx: &mut Transaction,
+        employee_pin: String,
+    ) -> Result<Value> {
+        let c = this.ensure_one()?.as_records();
+        let env = scope(c, tx, false).await?;
+        let c = c.with_env(env);
+        let trimmed = employee_pin.trim();
+        if trimmed.is_empty() {
+            return Ok(response(json!({ "status": "none" })));
+        }
+        let list = authorized_employees(&c, tx).await?;
+        let matches: Vec<AuthorizedEmployee> = list
+            .into_iter()
+            .filter(|emp| {
+                emp.pin_hash.as_deref().is_some_and(|hash| {
+                    erp_addon_hr::employee::verify_employee_pin(Some(hash), trimmed).is_ok()
+                })
+            })
+            .collect();
+        match matches.as_slice() {
+            [] => Ok(response(json!({ "status": "none" }))),
+            [one] => Ok(response(json!({
+                "status": "unique",
+                "employee": { "id": one.id, "name": one.name, "role": one.role }
+            }))),
+            many => {
+                let items: Vec<J> = many
+                    .iter()
+                    .map(|emp| json!({ "id": emp.id, "name": emp.name, "role": emp.role }))
+                    .collect();
+                Ok(response(json!({
+                    "status": "ambiguous",
+                    "employees": items
+                })))
+            }
+        }
+    }
+    #[method]
+    #[rpc(effect=write)]
+    async fn instant_open_v1(
+        this: &RecordSet<PosConfig>,
+        tx: &mut Transaction,
+        opening_cash: String,
+        opening_note: String,
+        employee_id: Option<i64>,
+        employee_pin: Option<String>,
+    ) -> Result<Value> {
+        tx.savepoint(async |tx| {
+            let cfg = this.ensure_one()?.as_records();
+            let env = scope(cfg, tx, false).await?;
+            let cfg = cfg.with_env(env.clone());
+            cfg.lock_for_update(tx, true).await?;
+            if cfg.cell(tx, "active").await? != Cell::Bool(true) {
+                return Err(invalid("This register is archived."));
+            }
+            let cfg_id = cfg.int()?;
+            let existing = cfg
+                .env()
+                .sudo(true)
+                .records("pos.session")?
+                .search_count(tx, &Domain::field("live_register_id")?.eq(cfg_id), Some(1))
+                .await?;
+            if existing > 0 {
+                return Err(Error::conflict("This register already has an open shift."));
+            }
+            let note = opening_note.trim();
+            if note.len() > 500 {
+                return Err(invalid("Opening note cannot exceed 500 characters."));
+            }
+            let cash_input = if opening_cash.trim().is_empty() {
+                "0"
+            } else {
+                opening_cash.trim()
+            };
+            let currency = cfg.related(tx, "currency_id").await?;
+            let opening = cash_amount(tx, &currency, cash_input).await?;
+            if opening < Decimal::ZERO {
+                return Err(invalid("Opening cash must be nonnegative."));
+            }
+            let company = relation(cfg.cell(tx, "company_id").await?)?;
+            let auth_emp =
+                authenticate_pos_employee(&cfg, tx, employee_id, employee_pin.as_deref()).await?;
+            let (emp_id, emp_name, emp_role) = if let Some(emp) = auth_emp {
+                (Some(emp.id), Some(emp.name), Some(emp.role))
+            } else {
+                let linked = env
+                    .sudo(true)
+                    .records("hr.employee")?
+                    .search_with(
+                        tx,
+                        &(Domain::field("company_id")?.eq(company)
+                            & Domain::field("user_id")?.eq(env.uid())
+                            & Domain::field("active")?.eq(true)),
+                        &SearchOptions::new().order("id asc").limit(1),
+                    )
+                    .await?;
+                if linked.is_empty() {
+                    let uname = match env
+                        .sudo(true)
+                        .records("res.users")?
+                        .browse([env.uid()])?
+                        .cell(tx, "name")
+                        .await?
+                    {
+                        Cell::Str(s) => Some(s.to_string()),
+                        _ => None,
+                    };
+                    (None, uname, Some("advanced"))
+                } else {
+                    (
+                        Some(linked.int()?),
+                        Some(text(linked.cell(tx, "name").await?)?),
+                        Some("advanced"),
+                    )
+                }
+            };
+            let now = tx.now().unwrap_or_else(DateTime::now);
+            let ends_at = DateTime::from_micros(
+                now.micros()
+                    .checked_add(12 * 60 * 60 * 1_000_000)
+                    .ok_or_else(|| invalid("Shift end timestamp overflow."))?,
+            );
+            let code = text(cfg.cell(tx, "code").await?)?;
+            let shift_name = format!("POS/{code}/{now}");
+            let mut create_vals = RawVals::new()
+                .set_cell("name", Cell::Str(shift_name.into()))
+                .set_cell("config_id", Cell::Id(cfg_id))
+                .set_cell("company_id", Cell::Id(company))
+                .set_cell("cashier_id", Cell::Id(env.uid()))
+                .set_cell("starts_at", Cell::DateTime(now))
+                .set_cell("ends_at", Cell::DateTime(ends_at))
+                .set_cell("opening_cash", Cell::Decimal(opening));
+            if let Some(eid) = emp_id {
+                create_vals.insert("employee_id".into(), Cell::Id(eid));
+            }
+            let session = env
+                .sudo(true)
+                .without_default_overrides()
+                .records("pos.session")?
+                .create(tx, vec![create_vals])
+                .await?;
+            let mut open_vals = RawVals::new()
+                .set_cell("state", Cell::Str("open".into()))
+                .set_cell("live_register_id", Cell::Id(cfg_id));
+            if let Some(ref ename) = emp_name {
+                open_vals.insert(
+                    "active_employee_name".into(),
+                    Cell::Str(ename.clone().into()),
+                );
+            }
+            if !note.is_empty() {
+                open_vals.insert("opening_note".into(), Cell::Str(note.into()));
+            }
+            session.sudo(true).write(tx, open_vals).await?;
+            let session = session.with_env(env);
+            crate::events::append(tx, &session, crate::events::Fact::Opened).await?;
+            Ok(response(session_payload(&session, tx, emp_role).await?))
+        })
+        .await
     }
     #[method(override)]
     async fn write(
@@ -629,6 +1063,111 @@ impl PosSession {
                     RawVals::new().set_cell("state", Cell::Str("cancelled".into())),
                 )
                 .await
+        })
+        .await
+    }
+    #[method]
+    #[rpc(effect=write)]
+    async fn open_with_control_v1(
+        this: &RecordSet<PosSession>,
+        tx: &mut Transaction,
+        opening_cash: String,
+        opening_note: String,
+        employee_id: Option<i64>,
+        employee_pin: Option<String>,
+    ) -> Result<Value> {
+        tx.savepoint(async |tx| {
+            let s = this.ensure_one()?.as_records();
+            let env = session_env(s, tx, false).await?;
+            let s = s.with_env(env);
+            advance(&s, tx).await?;
+            if state(&s, tx).await? != "scheduled" {
+                return Err(invalid("Open a scheduled session."));
+            }
+            let config = s.related(tx, "config_id").await?;
+            config.lock_for_update(tx, true).await?;
+            if config.cell(tx, "active").await? != Cell::Bool(true) {
+                return Err(invalid("This register is archived."));
+            }
+            let note = opening_note.trim();
+            if note.len() > 500 {
+                return Err(invalid("Opening note cannot exceed 500 characters."));
+            }
+            let cash_input = if opening_cash.trim().is_empty() {
+                "0"
+            } else {
+                opening_cash.trim()
+            };
+            let currency = s.related(tx, "currency_id").await?;
+            let opening = cash_amount(tx, &currency, cash_input).await?;
+            if opening < Decimal::ZERO {
+                return Err(invalid("Opening cash must be nonnegative."));
+            }
+            let auth_emp =
+                authenticate_pos_employee(&config, tx, employee_id, employee_pin.as_deref())
+                    .await?;
+            let mut open_vals = RawVals::new()
+                .set_cell("state", Cell::Str("open".into()))
+                .set_cell("live_register_id", Cell::Id(config.int()?))
+                .set_cell("opening_cash", Cell::Decimal(opening));
+            if !note.is_empty() {
+                open_vals.insert("opening_note".into(), Cell::Str(note.into()));
+            }
+            let emp_role = if let Some(emp) = auth_emp {
+                open_vals.insert("employee_id".into(), Cell::Id(emp.id));
+                open_vals.insert("active_employee_name".into(), Cell::Str(emp.name.into()));
+                Some(emp.role)
+            } else {
+                Some("advanced")
+            };
+            s.sudo(true).write(tx, open_vals).await?;
+            crate::events::append(tx, &s, crate::events::Fact::Opened).await?;
+            Ok(response(session_payload(&s, tx, emp_role).await?))
+        })
+        .await
+    }
+    #[method]
+    #[rpc(effect=write)]
+    async fn switch_cashier_v1(
+        this: &RecordSet<PosSession>,
+        tx: &mut Transaction,
+        employee_id: Option<i64>,
+        employee_pin: String,
+    ) -> Result<Value> {
+        tx.savepoint(async |tx| {
+            let s = this.ensure_one()?.as_records();
+            let env = session_env(s, tx, false).await?;
+            let s = s.with_env(env);
+            advance(&s, tx).await?;
+            if state(&s, tx).await? != "open" {
+                return Err(invalid("Switch crew on an open shift."));
+            }
+            let config = s.related(tx, "config_id").await?;
+            if config.cell(tx, "module_pos_hr").await? != Cell::Bool(true) {
+                return Err(invalid(
+                    "Enable multi-employee PIN login on this register to switch crew.",
+                ));
+            }
+            let Some(emp) =
+                authenticate_pos_employee(&config, tx, employee_id, Some(&employee_pin)).await?
+            else {
+                return Err(Error::access("Enter a valid employee PIN."));
+            };
+            s.sudo(true)
+                .write(
+                    tx,
+                    RawVals::new()
+                        .set_cell("employee_id", Cell::Id(emp.id))
+                        .set_cell("active_employee_name", Cell::Str(emp.name.clone().into())),
+                )
+                .await?;
+            crate::events::append(tx, &s, crate::events::Fact::CashierSwitched(emp.id)).await?;
+            Ok(response(json!({
+                "session_id": s.int()?,
+                "employee_id": emp.id,
+                "employee_name": emp.name,
+                "role": emp.role,
+            })))
         })
         .await
     }

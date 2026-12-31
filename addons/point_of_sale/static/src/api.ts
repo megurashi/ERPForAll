@@ -3,7 +3,7 @@
  * Typed JSON-2 client wrapper for `point_of_sale` and `membership` operations.
  * All write methods explicitly set `{ write: true }` and support RFC 9562 `idempotencyKey`.
  */
-import { newRequestId, type RpcClient } from "@erpforall/client";
+import { ClientError, newRequestId, type RpcClient } from "@erpforall/client";
 import {
   asArray,
   asNonEmptyString,
@@ -46,6 +46,12 @@ export interface PosRegisterRecord {
   readonly shift_sales: string;
   readonly shift_refunds: string;
   readonly last_variance: string;
+  readonly module_pos_hr?: boolean;
+  readonly cash_control?: boolean;
+  readonly printer_profile?: "pos80-standard" | "pos58-standard";
+  readonly printer_width_mm?: number;
+  readonly printer_transport?: "auto" | "web_bluetooth" | "local_bridge" | "browser";
+  readonly printer_bridge_url?: string;
 }
 
 export interface PosSessionRecord {
@@ -54,11 +60,15 @@ export interface PosSessionRecord {
   readonly config_id: [number, string];
   readonly company_id: [number, string];
   readonly cashier_id: [number, string];
+  readonly employee_id?: [number, string] | null;
+  readonly active_employee_name?: string;
+  readonly employee_role?: "basic" | "advanced" | null;
   readonly currency_id: [number, string];
   readonly state: "scheduled" | "open" | "closed" | "cancelled";
   readonly starts_at: string;
   readonly ends_at: string;
   readonly opening_cash: string;
+  readonly opening_note?: string;
   readonly expected_opening: string;
   readonly counted_cash: string;
   readonly expected_cash: string;
@@ -68,6 +78,31 @@ export interface PosSessionRecord {
   readonly closing_note: string;
   readonly closing_journal_id: [number, string] | null;
   readonly earlier_entry_ids: readonly number[];
+}
+
+export interface PosEmployeeSummary {
+  readonly id: number;
+  readonly name: string;
+  readonly role: "basic" | "advanced";
+  readonly has_pin: boolean;
+}
+
+export type PinResolutionResult =
+  | { readonly status: "none" }
+  | {
+      readonly status: "unique";
+      readonly employee: { readonly id: number; readonly name: string; readonly role: "basic" | "advanced" };
+    }
+  | {
+      readonly status: "ambiguous";
+      readonly employees: readonly { readonly id: number; readonly name: string; readonly role: "basic" | "advanced" }[];
+    };
+
+export interface SwitchCashierResult {
+  readonly session_id: number;
+  readonly employee_id: number;
+  readonly employee_name: string;
+  readonly role: "basic" | "advanced";
 }
 
 export interface PosCashEventRecord {
@@ -130,6 +165,8 @@ export interface PartnerSummary {
   readonly name: string;
   readonly phone: string;
   readonly email: string;
+  readonly wallet_balance?: string;
+  readonly is_member_active?: boolean;
 }
 
 function m2o(raw: unknown): [number, string] | null {
@@ -162,25 +199,33 @@ function shiftState(raw: unknown): PosSessionRecord["state"] {
 }
 
 const SESSION_FIELDS = [
-  "id", "name", "config_id", "company_id", "cashier_id", "currency_id", "state",
-  "starts_at", "ends_at", "opening_cash", "expected_opening", "counted_cash", "expected_cash",
-  "cash_difference", "sales", "refunds", "closing_note", "closing_journal_id", "earlier_entry_ids",
+  "id", "name", "config_id", "company_id", "cashier_id", "employee_id", "active_employee_name",
+  "currency_id", "state", "starts_at", "ends_at", "opening_cash", "expected_opening",
+  "opening_note", "counted_cash", "expected_cash", "cash_difference", "sales", "refunds",
+  "closing_note", "closing_journal_id", "earlier_entry_ids",
 ];
 
-function sessionRecord(raw: unknown, path: string): PosSessionRecord {
+function decodeSessionRecord(raw: unknown, path: string): PosSessionRecord {
   const r = asObject(raw, path);
+  const empRole = r["employee_role"] === "basic" || r["employee_role"] === "advanced"
+    ? r["employee_role"]
+    : null;
   return {
     id: asPositiveId(r["id"], `${path}.id`),
     name: asNonEmptyString(r["name"], `${path}.name`),
     config_id: requiredM2o(r["config_id"], `${path}.config_id`),
     company_id: requiredM2o(r["company_id"], `${path}.company_id`),
     cashier_id: requiredM2o(r["cashier_id"], `${path}.cashier_id`),
+    employee_id: m2o(r["employee_id"]),
+    active_employee_name: strOrEmpty(r["active_employee_name"]),
+    employee_role: empRole,
     currency_id: requiredM2o(r["currency_id"], `${path}.currency_id`),
     state: shiftState(r["state"]),
     starts_at: strOrEmpty(r["starts_at"]),
     ends_at: strOrEmpty(r["ends_at"]),
     opening_cash: numStr(r["opening_cash"]),
     expected_opening: numStr(r["expected_opening"]),
+    opening_note: strOrEmpty(r["opening_note"]),
     counted_cash: numStr(r["counted_cash"]),
     expected_cash: numStr(r["expected_cash"]),
     cash_difference: numStr(r["cash_difference"]),
@@ -219,6 +264,7 @@ export class PosApi {
         fields: [
           "id", "name", "code", "company_id", "currency_id", "membership_program_id",
           "cash_tolerance", "shift_status", "shift_cashier_id", "shift_sales", "shift_refunds", "last_variance",
+          "module_pos_hr", "cash_control", "printer_profile", "printer_width_mm", "printer_transport", "printer_bridge_url",
         ],
         order: "name asc, id asc",
         limit: 100,
@@ -228,6 +274,11 @@ export class PosApi {
     );
     return asArray(raw, "pos.config", 200).map((item, i) => {
       const r = asObject(item, `pos.config[${i}]`);
+      const transport = r["printer_transport"];
+      const printerTransport =
+        transport === "web_bluetooth" || transport === "local_bridge" || transport === "browser" || transport === "auto"
+          ? transport
+          : "auto";
       return {
         id: asPositiveId(r["id"], `pos.config[${i}].id`),
         name: asNonEmptyString(r["name"], `pos.config[${i}].name`),
@@ -241,6 +292,12 @@ export class PosApi {
         shift_sales: numStr(r["shift_sales"]),
         shift_refunds: numStr(r["shift_refunds"]),
         last_variance: numStr(r["last_variance"]),
+        module_pos_hr: Boolean(r["module_pos_hr"] ?? false),
+        cash_control: r["cash_control"] === undefined ? true : Boolean(r["cash_control"]),
+        printer_profile: r["printer_profile"] === "pos58-standard" ? "pos58-standard" : "pos80-standard",
+        printer_width_mm: r["printer_width_mm"] === 58 ? 58 : 80,
+        printer_transport: printerTransport,
+        printer_bridge_url: strOrEmpty(r["printer_bridge_url"]).trim() || "http://127.0.0.1:19100",
       };
     });
   }
@@ -274,7 +331,7 @@ export class PosApi {
       },
       { ...(signal ? { signal } : {}) },
     );
-    return asArray(raw, "pos.session", 100).map((item, i) => sessionRecord(item, `pos.session[${i}]`));
+    return asArray(raw, "pos.session", 100).map((item, i) => decodeSessionRecord(item, `pos.session[${i}]`));
   }
 
   async readSession(sessionId: number, companyId: number, signal?: AbortSignal): Promise<PosSessionRecord> {
@@ -290,7 +347,140 @@ export class PosApi {
     );
     const rows = asArray(raw, "pos.session.read", 1);
     if (rows.length === 0) throw new Error(`Shift ${sessionId} not found.`);
-    return sessionRecord(rows[0], "pos.session");
+    return decodeSessionRecord(rows[0], "pos.session");
+  }
+
+  async listRegisterEmployees(configId: number, companyId: number, signal?: AbortSignal): Promise<PosEmployeeSummary[]> {
+    const raw = await this.rpc.call(
+      "pos.config",
+      "pos_employees_v1",
+      { ids: [configId], context: this.ctx(companyId) },
+      { ...(signal ? { signal } : {}) },
+    );
+    return asArray(raw, "pos_employees_v1", 500).map((item, i) => {
+      const r = asObject(item, `pos_employees_v1[${i}]`);
+      const role = r["role"] === "basic" ? "basic" : "advanced";
+      return {
+        id: asPositiveId(r["id"], `pos_employees_v1[${i}].id`),
+        name: asNonEmptyString(r["name"], `pos_employees_v1[${i}].name`),
+        role,
+        has_pin: Boolean(r["has_pin"]),
+      };
+    });
+  }
+
+  async resolveEmployeePin(configId: number, companyId: number, employeePin: string): Promise<PinResolutionResult> {
+    const raw = await this.rpc.call(
+      "pos.config",
+      "resolve_employee_pin_v1",
+      { ids: [configId], employee_pin: employeePin, context: this.ctx(companyId) },
+    );
+    const r = asObject(raw, "resolve_employee_pin_v1");
+    const status = strOrEmpty(r["status"]);
+    if (status === "none") return { status: "none" };
+    if (status === "unique") {
+      const emp = asObject(r["employee"], "resolve_employee_pin_v1.employee");
+      return {
+        status: "unique",
+        employee: {
+          id: asPositiveId(emp["id"], "employee.id"),
+          name: asNonEmptyString(emp["name"], "employee.name"),
+          role: emp["role"] === "basic" ? "basic" : "advanced",
+        },
+      };
+    }
+    if (status === "ambiguous") {
+      const employees = asArray(r["employees"], "resolve_employee_pin_v1.employees", 100).map((item, i) => {
+        const emp = asObject(item, `employees[${i}]`);
+        return {
+          id: asPositiveId(emp["id"], `employees[${i}].id`),
+          name: asNonEmptyString(emp["name"], `employees[${i}].name`),
+          role: (emp["role"] === "basic" ? "basic" : "advanced") as "basic" | "advanced",
+        };
+      });
+      return { status: "ambiguous", employees };
+    }
+    throw new Error(`Unexpected resolve_employee_pin_v1 status "${status}".`);
+  }
+
+  async instantOpen(
+    configId: number,
+    companyId: number,
+    input: {
+      openingCash: string;
+      openingNote?: string;
+      employeeId?: number | null;
+      employeePin?: string | null;
+    },
+    idempotencyKey = newRequestId(),
+  ): Promise<PosSessionRecord> {
+    const raw = await this.rpc.call(
+      "pos.config",
+      "instant_open_v1",
+      {
+        ids: [configId],
+        opening_cash: input.openingCash,
+        opening_note: input.openingNote ?? "",
+        employee_id: input.employeeId ?? null,
+        employee_pin: input.employeePin ?? null,
+        context: this.ctx(companyId),
+      },
+      { write: true, idempotencyKey },
+    );
+    return decodeSessionRecord(raw, "instant_open_v1");
+  }
+
+  async openWithControl(
+    sessionId: number,
+    companyId: number,
+    input: {
+      openingCash: string;
+      openingNote?: string;
+      employeeId?: number | null;
+      employeePin?: string | null;
+    },
+    idempotencyKey = newRequestId(),
+  ): Promise<PosSessionRecord> {
+    const raw = await this.rpc.call(
+      "pos.session",
+      "open_with_control_v1",
+      {
+        ids: [sessionId],
+        opening_cash: input.openingCash,
+        opening_note: input.openingNote ?? "",
+        employee_id: input.employeeId ?? null,
+        employee_pin: input.employeePin ?? null,
+        context: this.ctx(companyId),
+      },
+      { write: true, idempotencyKey },
+    );
+    return decodeSessionRecord(raw, "open_with_control_v1");
+  }
+
+  async switchCashier(
+    sessionId: number,
+    companyId: number,
+    input: { employeeId?: number | null; employeePin: string },
+    idempotencyKey = newRequestId(),
+  ): Promise<SwitchCashierResult> {
+    const raw = await this.rpc.call(
+      "pos.session",
+      "switch_cashier_v1",
+      {
+        ids: [sessionId],
+        employee_id: input.employeeId ?? null,
+        employee_pin: input.employeePin,
+        context: this.ctx(companyId),
+      },
+      { write: true, idempotencyKey },
+    );
+    const r = asObject(raw, "switch_cashier_v1");
+    return {
+      session_id: asPositiveId(r["session_id"], "switch_cashier_v1.session_id"),
+      employee_id: asPositiveId(r["employee_id"], "switch_cashier_v1.employee_id"),
+      employee_name: asNonEmptyString(r["employee_name"], "switch_cashier_v1.employee_name"),
+      role: r["role"] === "basic" ? "basic" : "advanced",
+    };
   }
 
   async openSession(
@@ -656,24 +846,53 @@ export class PosApi {
     );
   }
 
-  async searchPartners(query: string, companyId: number): Promise<PartnerSummary[]> {
+  async searchPartners(query: string, companyId: number, includeWallet = true): Promise<PartnerSummary[]> {
     const trimmed = query.trim();
     const domain: unknown[] = trimmed
       ? ["|", ["name", "ilike", trimmed], ["phone", "ilike", trimmed]]
       : [];
-    const raw = await this.rpc.call("res.partner", "search_read", {
-      domain,
-      fields: ["id", "name", "phone", "email"],
-      limit: 12,
-      context: this.ctx(companyId),
-    });
+    const baseFields = ["id", "name", "phone", "email"];
+    const walletFields = [...baseFields, "wallet_balance", "is_member_active"];
+    let raw: unknown;
+    if (includeWallet) {
+      try {
+        raw = await this.rpc.call("res.partner", "search_read", {
+          domain,
+          fields: walletFields,
+          limit: 12,
+          context: this.ctx(companyId),
+        });
+      } catch (err) {
+        if (err instanceof ClientError && err.kind === "validation") {
+          raw = await this.rpc.call("res.partner", "search_read", {
+            domain,
+            fields: baseFields,
+            limit: 12,
+            context: this.ctx(companyId),
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      raw = await this.rpc.call("res.partner", "search_read", {
+        domain,
+        fields: baseFields,
+        limit: 12,
+        context: this.ctx(companyId),
+      });
+    }
     return asArray(raw, "res.partner", 50).map((item, i) => {
       const r = asObject(item, `res.partner[${i}]`);
+      const hasWalletBalance = r["wallet_balance"] !== undefined && r["wallet_balance"] !== null;
+      const hasMemberActive = r["is_member_active"] !== undefined && r["is_member_active"] !== null;
       return {
         id: asPositiveId(r["id"], `res.partner[${i}].id`),
         name: strOrEmpty(r["name"]),
         phone: strOrEmpty(r["phone"]),
         email: strOrEmpty(r["email"]),
+        ...(hasWalletBalance ? { wallet_balance: numStr(r["wallet_balance"]) } : {}),
+        ...(hasMemberActive ? { is_member_active: Boolean(r["is_member_active"]) } : {}),
       };
     });
   }

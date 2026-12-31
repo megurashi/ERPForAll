@@ -61,6 +61,8 @@ members = [
     "addons/membership",
     "addons/point_of_sale",
     "addons/pos_restaurant",
+    "addons/sultan_pos_wallet",
+    "addons/sultan_extensions",
     "addons/project",
     "addons/helpdesk",
     "addons/helpdesk_project",
@@ -187,6 +189,8 @@ erp-addon-promotion = { path = "addons/promotion" }
 erp-addon-membership = { path = "addons/membership" }
 erp-addon-point_of_sale = { path = "addons/point_of_sale" }
 erp-addon-pos_restaurant = { path = "addons/pos_restaurant" }
+erp-addon-sultan_pos_wallet = { path = "addons/sultan_pos_wallet" }
+erp-addon-sultan_extensions = { path = "addons/sultan_extensions" }
 erp-addon-sale_crm = { path = "addons/sale_crm" }
 erp-addon-trade_history_migration = { path = "addons/trade_history_migration" }
 erp-addon-web-grid = { path = "addons/web_grid" }

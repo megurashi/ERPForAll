@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 erp-sdk.workspace = true
+erp-addon-hr.workspace = true
+erp-addon-product.workspace = true
 
 [lints]
 workspace = true

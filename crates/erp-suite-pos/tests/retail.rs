@@ -1643,3 +1643,315 @@ async fn late_receipt_review() {
     tx.commit().await.unwrap();
     db.cleanup().await.unwrap();
 }
+
+#[test]
+fn cashier_instant_open_employee_pin_handover_and_role_gating() {
+    use erp_fields::RecId;
+    use erp_orm::{Command, RawVals, UserId};
+    run(async {
+        let (db, orm) = support::demo().await;
+        let config = support::xid(&db, "point_of_sale", "demo_register").await;
+        let company = support::xid(&db, "membership", "demo_operator").await;
+        let cashier_uid = support::xid(&db, "point_of_sale", "demo_cashier").await;
+        let product = support::xid(&db, "point_of_sale", "demo_service").await;
+        let cash = support::xid(&db, "point_of_sale", "demo_cash").await;
+
+        let mut setup = support::membership_setup(&orm).await.unwrap();
+        let setup_env = setup.env().with_company(company).unwrap();
+        let employees = setup_env.records("hr.employee").unwrap();
+        let emp_basic_a = employees
+            .create(
+                &mut setup,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Cashier A".into()))
+                        .set_cell("company_id", Cell::Id(company))
+                        .set_cell("pin", Cell::Str("9011".into())),
+                ],
+            )
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        let emp_basic_b = employees
+            .create(
+                &mut setup,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Silva Test".into()))
+                        .set_cell("company_id", Cell::Id(company))
+                        .set_cell("pin", Cell::Str("9011".into())),
+                ],
+            )
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+        let emp_adv = employees
+            .create(
+                &mut setup,
+                vec![
+                    RawVals::new()
+                        .set_cell("name", Cell::Str("Cashier B".into()))
+                        .set_cell("company_id", Cell::Id(company))
+                        .set_cell("pin", Cell::Str("9022".into())),
+                ],
+            )
+            .await
+            .unwrap()
+            .int()
+            .unwrap();
+
+        // Stored PINs must be PBKDF2-SHA256 hashed, never plaintext.
+        let stored_pin: String = setup
+            .query("SELECT pin FROM hr_employee WHERE id = $1", &[&emp_basic_a])
+            .await
+            .unwrap()[0]
+            .get(0);
+        assert!(stored_pin.starts_with("$pbkdf2-sha256$100000$"));
+
+        let cfg = setup_env
+            .records("pos.config")
+            .unwrap()
+            .browse([config])
+            .unwrap();
+        cfg.write(
+            &mut setup,
+            RawVals::new()
+                .set_cell("module_pos_hr", Cell::Bool(true))
+                .set_cell("cash_control", Cell::Bool(true))
+                .set_commands(
+                    "basic_employee_ids",
+                    [Command::set([
+                        RecId::from_real(emp_basic_a).unwrap(),
+                        RecId::from_real(emp_basic_b).unwrap(),
+                    ])],
+                )
+                .set_commands(
+                    "advanced_employee_ids",
+                    [Command::set([RecId::from_real(emp_adv).unwrap()])],
+                ),
+        )
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        drop(setup);
+
+        let application = support::application(&db, &orm).await;
+        let mut tx = application
+            .begin(UserId::new(cashier_uid).unwrap())
+            .await
+            .unwrap();
+        let env = tx.env().with_company(company).unwrap();
+        let cfg = env.records("pos.config").unwrap().browse([config]).unwrap();
+
+        // 1. Cashier without hr.group_hr_user can list authorized employees (without PIN hashes)
+        let list = body(
+            cfg.call::<_, Value>(&mut tx, "pos_employees_v1", ())
+                .await
+                .unwrap(),
+        );
+        let rows = list.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .all(|row| row.get("pin").is_none() && row["has_pin"] == true)
+        );
+
+        // 2. PIN resolution handles ambiguous, unique, and invalid PINs
+        let ambig = body(
+            cfg.call::<_, Value>(&mut tx, "resolve_employee_pin_v1", ("9011".to_owned(),))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(ambig["status"], "ambiguous");
+        assert_eq!(ambig["employees"].as_array().unwrap().len(), 2);
+
+        let uniq = body(
+            cfg.call::<_, Value>(&mut tx, "resolve_employee_pin_v1", ("9022".to_owned(),))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(uniq["status"], "unique");
+        assert_eq!(uniq["employee"]["id"], emp_adv);
+        assert_eq!(uniq["employee"]["role"], "advanced");
+
+        let none = body(
+            cfg.call::<_, Value>(&mut tx, "resolve_employee_pin_v1", ("9999".to_owned(),))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(none["status"], "none");
+
+        // 3. Ambiguous instant_open without employee_id fails cleanly
+        assert!(
+            tx.savepoint(async |tx| {
+                cfg.call::<_, Value>(
+                    tx,
+                    "instant_open_v1",
+                    (
+                        "150000".to_owned(),
+                        "Float".to_owned(),
+                        None::<i64>,
+                        Some("9011".to_owned()),
+                    ),
+                )
+                .await
+            })
+            .await
+            .is_err()
+        );
+
+        // 4. Cashier (NOT manager) instant-opens register as basic employee without user_id
+        let opened = body(
+            cfg.call::<_, Value>(
+                &mut tx,
+                "instant_open_v1",
+                (
+                    "150000".to_owned(),
+                    "Morning till".to_owned(),
+                    Some(emp_basic_a),
+                    Some("9011".to_owned()),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        let sid = opened["id"].as_i64().unwrap();
+        assert_eq!(opened["state"], "open");
+        assert_eq!(opened["opening_cash"], "150000");
+        assert_eq!(opened["opening_note"], "Morning till");
+        assert_eq!(opened["active_employee_name"], "Cashier A");
+        assert_eq!(opened["employee_role"], "basic");
+
+        let session = env.records("pos.session").unwrap().browse([sid]).unwrap();
+
+        // 5. Order records active employee_id and employee_name
+        let mut cart1 = json!({
+            "key": "hr-order-1",
+            "lines": [{"key": "l1", "product_id": product, "qty": "1"}],
+            "payments": []
+        });
+        let q1 = call(&session, &mut tx, "quote_v1", &cart1).await;
+        cart1["payments"] = json!([{"method_id": cash, "amount": q1["total"]}]);
+        let paid1 = call(&session, &mut tx, "submit_v1", &cart1).await;
+        let ord1_id = paid1["order_id"].as_i64().unwrap();
+        let ord1 = env.records("pos.order").unwrap().browse([ord1_id]).unwrap();
+        assert_eq!(
+            ord1.cell(&mut tx, "employee_id").await.unwrap(),
+            Cell::Id(emp_basic_a)
+        );
+        assert_eq!(
+            ord1.cell(&mut tx, "employee_name").await.unwrap(),
+            Cell::Str("Cashier A".into())
+        );
+        let rec1 = body(
+            ord1.call::<_, Value>(&mut tx, "receipt_v1", ())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(rec1["employee_id"], emp_basic_a);
+        assert_eq!(rec1["employee_name"], "Cashier A");
+
+        // 6. Basic employee cannot refund even if underlying user has group_returns
+        let line1 = ord1.related(&mut tx, "line_ids").await.unwrap();
+        let refund_req = json!({
+            "key": "hr-ret-1",
+            "session_id": sid,
+            "reason": "Test",
+            "lines": [{"line_id": line1.int().unwrap(), "qty": "1"}],
+            "payments": [],
+            "refund_method_id": cash
+        });
+        assert!(
+            tx.savepoint(async |tx| {
+                ord1.call::<_, Value>(tx, "refund_v1", (refund_req.to_string(),))
+                    .await
+            })
+            .await
+            .is_err()
+        );
+
+        // 7. Crew handover keeps same session open, logs cashier.switched, and unlocks advanced role
+        let switched = body(
+            session
+                .call::<_, Value>(
+                    &mut tx,
+                    "switch_cashier_v1",
+                    (Some(emp_adv), "9022".to_owned()),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(switched["session_id"], sid);
+        assert_eq!(switched["employee_id"], emp_adv);
+        assert_eq!(switched["employee_name"], "Cashier B");
+        assert_eq!(switched["role"], "advanced");
+        assert_eq!(
+            session.cell(&mut tx, "state").await.unwrap(),
+            Cell::Str("open".into())
+        );
+        assert_eq!(
+            session.cell(&mut tx, "active_employee_name").await.unwrap(),
+            Cell::Str("Cashier B".into())
+        );
+
+        // 8. Second order records new active employee, and refund succeeds under advanced role
+        let mut cart2 = json!({
+            "key": "hr-order-2",
+            "lines": [{"key": "l1", "product_id": product, "qty": "1"}],
+            "payments": []
+        });
+        let q2 = call(&session, &mut tx, "quote_v1", &cart2).await;
+        cart2["payments"] = json!([{"method_id": cash, "amount": q2["total"]}]);
+        let paid2 = call(&session, &mut tx, "submit_v1", &cart2).await;
+        let ord2 = env
+            .records("pos.order")
+            .unwrap()
+            .browse([paid2["order_id"].as_i64().unwrap()])
+            .unwrap();
+        assert_eq!(
+            ord2.cell(&mut tx, "employee_id").await.unwrap(),
+            Cell::Id(emp_adv)
+        );
+        assert_eq!(
+            ord2.cell(&mut tx, "employee_name").await.unwrap(),
+            Cell::Str("Cashier B".into())
+        );
+        let refunded = call(&ord1, &mut tx, "refund_v1", &refund_req).await;
+        assert_eq!(refunded["state"], "refund");
+
+        // 9. Genuine shift close records counted_cash and closing_note and emits shift.closed
+        let total1 = q1["total"].as_str().unwrap().parse::<Decimal>().unwrap();
+        let total2 = q2["total"].as_str().unwrap().parse::<Decimal>().unwrap();
+        let expected_cash = Decimal::from(150_000) + total2;
+        session
+            .call::<_, ()>(
+                &mut tx,
+                "close_v1",
+                (expected_cash.to_string(), "Evening close".to_owned()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session.cell(&mut tx, "state").await.unwrap(),
+            Cell::Str("closed".into())
+        );
+
+        let events = event_page(&mut tx, config, 0, 50).await;
+        let types: Vec<&str> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["type"].as_str().unwrap())
+            .collect();
+        assert!(types.contains(&"shift.opened"));
+        assert!(types.contains(&"cashier.switched"));
+        assert!(types.contains(&"shift.closed"));
+        let _ = total1;
+
+        tx.rollback().await.unwrap();
+        drop(tx);
+        db.cleanup().await.unwrap();
+    });
+}

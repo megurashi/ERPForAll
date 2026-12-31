@@ -1,8 +1,110 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use erp_addon_product::ProductTemplate;
 use erp_sdk::prelude::*;
+
+#[model(
+    name = "pos.category",
+    description = "Point of Sale Category",
+    order = "sequence asc, name asc, id asc",
+    rec_name = "name",
+    company_access = direct(field = "company_id", branch = "ancestor", empty = "allow")
+)]
+pub struct PosCategory {
+    #[field(char, required = true, string = "Category Name")]
+    pub name: Option<Arc<str>>,
+    #[field(
+        many2one,
+        comodel = "pos.category",
+        ondelete = "set null",
+        index = true,
+        string = "Parent Category"
+    )]
+    pub parent_id: Option<RecId>,
+    #[field(
+        one2many,
+        comodel = "pos.category",
+        inverse_name = "parent_id",
+        string = "Subcategories"
+    )]
+    pub child_ids: Vec<RecId>,
+    #[field(integer, default = 10, string = "Sequence")]
+    pub sequence: i32,
+    #[field(
+        many2one,
+        comodel = "res.company",
+        ondelete = "set null",
+        index = true,
+        string = "Company"
+    )]
+    pub company_id: Option<RecId>,
+    #[field(boolean, default = true, string = "Active")]
+    pub active: bool,
+}
+
+#[extend(ProductTemplate, addon = "point_of_sale")]
+pub struct ProductTemplatePosCategory {
+    #[field(
+        many2many,
+        comodel = "pos.category",
+        relation = "pos_category_product_template_rel",
+        column1 = "product_template_id",
+        column2 = "pos_category_id",
+        string = "POS Categories"
+    )]
+    pub pos_categ_ids: Vec<RecId>,
+}
 
 #[model(name="pos.config", description="POS Register", rec_name="name", company_access=direct(field="company_id", branch="exact", empty="deny"), constraints=[("_c0","unique(company_id,code)","Choose a unique register code within the company."),("_c1","CHECK(cash_tolerance >= 0)","Cash tolerance must be nonnegative.")])]
 pub struct PosConfig {
+    #[field(boolean, default = false, string = "Multi-Employee PIN Login")]
+    pub module_pos_hr: bool,
+    #[field(boolean, default = true, string = "Cash Control Prompt")]
+    pub cash_control: bool,
+    #[field(
+        many2many,
+        comodel = "hr.employee",
+        relation = "pos_hr_basic_employee_hr_employee",
+        column1 = "pos_config_id",
+        column2 = "hr_employee_id",
+        string = "Basic Cashiers"
+    )]
+    pub basic_employee_ids: Vec<RecId>,
+    #[field(
+        many2many,
+        comodel = "hr.employee",
+        relation = "pos_hr_advanced_employee_hr_employee",
+        column1 = "pos_config_id",
+        column2 = "hr_employee_id",
+        string = "Advanced Cashiers"
+    )]
+    pub advanced_employee_ids: Vec<RecId>,
+    #[field(
+        selection,
+        selection = [("pos80-standard", "POS80 80mm"), ("pos58-standard", "POS58 58mm")],
+        default = "pos80-standard",
+        string = "Printer Profile"
+    )]
+    pub printer_profile: Option<Arc<str>>,
+    #[field(integer, default = 80, string = "Printer Width (mm)")]
+    pub printer_width_mm: i32,
+    #[field(
+        selection,
+        selection = [
+            ("auto", "Auto"),
+            ("web_bluetooth", "Direct Bluetooth"),
+            ("local_bridge", "Local Bridge"),
+            ("browser", "Browser Print")
+        ],
+        default = "auto",
+        string = "Printer Transport"
+    )]
+    pub printer_transport: Option<Arc<str>>,
+    #[field(
+        char,
+        default = "http://127.0.0.1:19100",
+        string = "Printer Bridge URL"
+    )]
+    pub printer_bridge_url: Option<Arc<str>>,
     /// The accounts that read this register's events. A Retail Manager chooses them by name,
     /// although only administrators read user accounts.
     #[field(
@@ -215,6 +317,10 @@ pub struct PosSession {
     pub cashier_id: Option<RecId>,
     #[field(many2one, comodel = "hr.employee", ondelete = "restrict")]
     pub employee_id: Option<RecId>,
+    #[field(char, string = "Active Employee")]
+    pub active_employee_name: Option<Arc<str>>,
+    #[field(text, string = "Opening Note")]
+    pub opening_note: Option<Arc<str>>,
     #[field(datetime, required = true)]
     pub starts_at: Option<DateTime>,
     #[field(datetime, required = true)]
@@ -323,6 +429,16 @@ pub struct PosCashEvent {
     pub session_id: Option<RecId>,
     #[field(
         many2one,
+        comodel = "hr.employee",
+        ondelete = "set null",
+        index = true,
+        string = "Cashier Employee"
+    )]
+    pub employee_id: Option<RecId>,
+    #[field(char, string = "Cashier Name")]
+    pub employee_name: Option<Arc<str>>,
+    #[field(
+        many2one,
         comodel = "res.currency",
         related = "session_id.currency_id",
         store = true
@@ -365,6 +481,16 @@ pub struct PosOrder {
         required = true
     )]
     pub session_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "hr.employee",
+        ondelete = "set null",
+        index = true,
+        string = "Cashier Employee"
+    )]
+    pub employee_id: Option<RecId>,
+    #[field(char, string = "Cashier Name")]
+    pub employee_name: Option<Arc<str>>,
     #[field(
         many2one,
         comodel = "res.currency",
@@ -533,6 +659,16 @@ pub struct PosCatalog {
         required = true
     )]
     pub session_id: Option<RecId>,
+    #[field(
+        many2one,
+        comodel = "hr.employee",
+        ondelete = "set null",
+        index = true,
+        string = "Cashier Employee"
+    )]
+    pub employee_id: Option<RecId>,
+    #[field(char, string = "Cashier Name")]
+    pub employee_name: Option<Arc<str>>,
     #[field(date, required = true)]
     pub business_date: Option<Date>,
     #[field(text, required = true, groups = "base.group_system")]

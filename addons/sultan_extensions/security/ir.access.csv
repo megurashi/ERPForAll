@@ -1,0 +1,13 @@
+id,name,model_id/id,group_id/id,operation,domain
+sultan_wa_log_user,sultan.whatsapp.log user,model_sultan_whatsapp_log,base.group_user,cr,
+sultan_wa_log_admin,sultan.whatsapp.log admin,model_sultan_whatsapp_log,base.group_system,crud,
+sultan_wa_session_user,sultan.whatsapp.session user,model_sultan_whatsapp_session,base.group_user,r,
+sultan_wa_session_admin,sultan.whatsapp.session admin,model_sultan_whatsapp_session,base.group_system,crud,
+sultan_bank_import_user,sultan.bank.import.batch user,model_sultan_bank_import_batch,base.group_user,crud,
+sultan_intercompany_user,sultan.intercompany.transfer user,model_sultan_intercompany_transfer,base.group_user,crud,
+sultan_opname_user,sultan.stock.opname user,model_sultan_stock_opname,base.group_user,crud,
+sultan_gl_restriction_user,sultan.gl.restriction user,model_sultan_gl_restriction,base.group_user,r,
+sultan_gl_restriction_manager,sultan.gl.restriction manager,model_sultan_gl_restriction,account.group_account_manager,crud,
+sultan_hidden_menu_user,sultan.hidden.menu user,model_sultan_hidden_menu,base.group_user,r,
+sultan_hidden_menu_admin,sultan.hidden.menu admin,model_sultan_hidden_menu,base.group_system,crud,
+sultan_smtp_route_admin,sultan.smtp.route admin,model_sultan_smtp_route,base.group_system,crud,

@@ -1,0 +1,9 @@
+name = "Sultan POS Customer Wallet"
+summary = "Customer wallet balances, PIN verification, top-up, and transaction ledger for POS"
+description = "Ports its_custom_pos_customer_wallet_management core schema and validation rules to ERPForAll."
+version = "1.0.0"
+license = "MIT OR Apache-2.0"
+author = "Sultan"
+category = "Point of Sale"
+depends = ["base", "product", "point_of_sale"]
+data = ["security/ir.access.csv", "views/wallet_views.xml"]

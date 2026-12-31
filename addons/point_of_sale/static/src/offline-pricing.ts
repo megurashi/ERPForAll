@@ -12,6 +12,7 @@ import type {
   TenderInput,
   BundleSelection,
   ReceiptBundle,
+  CatalogCategory,
   CatalogPaymentMethod,
   CatalogProduct,
   CatalogResponse,
@@ -33,6 +34,7 @@ export interface StoredCatalog {
   readonly fetched_at_ms: number;
   readonly products: readonly CatalogProduct[];
   readonly gift_products: readonly CatalogProduct[];
+  readonly categories?: readonly CatalogCategory[];
   readonly payment_methods: readonly CatalogPaymentMethod[];
   readonly promotion: PromotionCatalogSnapshot;
 }
@@ -69,6 +71,9 @@ export function applyCatalogDelta(
     fetched_at_ms: nowMs,
     products,
     gift_products: [...delta.gift_products],
+    ...((delta.categories ?? current?.categories) !== undefined
+      ? { categories: [...(delta.categories ?? current?.categories ?? [])] }
+      : {}),
     payment_methods: [...delta.payment_methods],
     promotion: delta.promotion,
   };

@@ -149,11 +149,17 @@ describe("Receipt rendering & Device bridge print semantics", () => {
       bridgeAndroid.dispose();
     }
     const browser = new BrowserDeviceBridge(print);
+    expect((await browser.testConnection()).ok).toBe(true);
     expect((await browser.submitPrint(origJob)).status).toBe("failed_before_send");
     expect((await browser.submitPrint(origJob)).status).toBe("handed_off");
     expect((await browser.submitPrint(origJob)).status).toBe("handed_off");
     expect(print).toHaveBeenCalledTimes(2);
     browser.dispose();
+
+    expect((await bridge.testConnection("receipt-80")).ok).toBe(true);
+    expect(bridge.getProfile().profileId).toBe("pos80-standard");
+    bridge.setProfile({ widthMm: 58, profileId: "pos58-standard" });
+    expect(bridge.getProfile().widthMm).toBe(58);
 
     const res1 = await bridge.submitPrint(origJob);
     expect(res1.status).toBe("confirmed");

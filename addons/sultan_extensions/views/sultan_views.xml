@@ -1,0 +1,525 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="sale_order_global_discount_form" model="ir.ui.view">
+    <field name="name">sale.order.form.sultan_global_discount</field>
+    <field name="model">sale.order</field>
+    <field name="inherit_id" ref="sale.view_order_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//sheet" position="inside">
+        <group string="Global Discount" name="sultan_global_discount">
+          <field name="sultan_discount_type"/>
+          <field name="sultan_discount_rate"/>
+          <field name="sultan_amount_discount" readonly="1"/>
+        </group>
+      </xpath>
+    </field>
+  </record>
+
+  <record id="purchase_order_global_discount_form" model="ir.ui.view">
+    <field name="name">purchase.order.form.sultan_global_discount</field>
+    <field name="model">purchase.order</field>
+    <field name="inherit_id" ref="purchase.purchase_order_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//sheet" position="inside">
+        <group string="Global Discount" name="sultan_global_discount">
+          <field name="sultan_discount_type"/>
+          <field name="sultan_discount_rate"/>
+          <field name="sultan_amount_discount" readonly="1"/>
+        </group>
+      </xpath>
+    </field>
+  </record>
+
+  <record id="sultan_whatsapp_log_list" model="ir.ui.view">
+    <field name="name">sultan.whatsapp.log.list</field>
+    <field name="model">sultan.whatsapp.log</field>
+    <field name="arch" type="xml">
+      <list string="WhatsApp Logs">
+        <field name="phone"/>
+        <field name="message_type"/>
+        <field name="status"/>
+        <field name="session_id"/>
+        <field name="attempts"/>
+        <field name="sent_at"/>
+        <field name="company_id"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="sultan_whatsapp_session_list" model="ir.ui.view">
+    <field name="name">sultan.whatsapp.session.list</field>
+    <field name="model">sultan.whatsapp.session</field>
+    <field name="arch" type="xml">
+      <list string="WhatsApp Sessions">
+        <field name="name"/>
+        <field name="phone_number"/>
+        <field name="state"/>
+        <field name="message_type"/>
+        <field name="allow_all_companies"/>
+        <field name="active"/>
+        <field name="company_id"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="sultan_bank_import_batch_list" model="ir.ui.view">
+    <field name="name">sultan.bank.import.batch.list</field>
+    <field name="model">sultan.bank.import.batch</field>
+    <field name="arch" type="xml">
+      <list string="Bank Import Batches">
+        <field name="filename"/>
+        <field name="journal_id"/>
+        <field name="line_count"/>
+        <field name="state"/>
+        <field name="company_id"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="sultan_intercompany_transfer_list" model="ir.ui.view">
+    <field name="name">sultan.intercompany.transfer.list</field>
+    <field name="model">sultan.intercompany.transfer</field>
+    <field name="arch" type="xml">
+      <list string="Inter-Company Transfers">
+        <field name="name"/>
+        <field name="source_company_id"/>
+        <field name="dest_company_id"/>
+        <field name="state"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="sultan_stock_opname_list" model="ir.ui.view">
+    <field name="name">sultan.stock.opname.list</field>
+    <field name="model">sultan.stock.opname</field>
+    <field name="arch" type="xml">
+      <list string="Stock Opname">
+        <field name="reference"/>
+        <field name="company_id"/>
+        <field name="location_id"/>
+        <field name="product_id"/>
+        <field name="theoretical_qty"/>
+        <field name="counted_qty"/>
+        <field name="variance_qty"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="sultan_gl_restriction_list" model="ir.ui.view">
+    <field name="name">sultan.gl.restriction.list</field>
+    <field name="model">sultan.gl.restriction</field>
+    <field name="arch" type="xml">
+      <list string="GL Account Restrictions">
+        <field name="name"/>
+        <field name="user_id"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="sultan_hidden_menu_list" model="ir.ui.view">
+    <field name="name">sultan.hidden.menu.list</field>
+    <field name="model">sultan.hidden.menu</field>
+    <field name="arch" type="xml">
+      <list string="Hidden Menus">
+        <field name="user_id"/>
+        <field name="menu_xml_id"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="sultan_smtp_route_list" model="ir.ui.view">
+    <field name="name">sultan.smtp.route.list</field>
+    <field name="model">sultan.smtp.route</field>
+    <field name="arch" type="xml">
+      <list string="Dynamic SMTP Routes">
+        <field name="sender_domain"/>
+        <field name="smtp_host"/>
+        <field name="smtp_port"/>
+        <field name="priority"/>
+        <field name="active"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="sultan_whatsapp_log_form" model="ir.ui.view">
+    <field name="name">sultan.whatsapp.log.form</field>
+    <field name="model">sultan.whatsapp.log</field>
+    <field name="arch" type="xml">
+      <form string="WhatsApp Log">
+        <header>
+          <button name="action_retry" type="object" string="Retry" class="btn-primary" invisible="status != 'failed'"/>
+        </header>
+        <sheet>
+          <group>
+            <field name="phone"/>
+            <field name="message_type"/>
+            <field name="status"/>
+            <field name="session_id"/>
+            <field name="source_model"/>
+            <field name="source_id"/>
+            <field name="attempts"/>
+            <field name="sent_at"/>
+            <field name="company_id"/>
+          </group>
+          <group string="Content">
+            <field name="message"/>
+            <field name="error_message"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
+  <record id="sultan_whatsapp_session_form" model="ir.ui.view">
+    <field name="name">sultan.whatsapp.session.form</field>
+    <field name="model">sultan.whatsapp.session</field>
+    <field name="arch" type="xml">
+      <form string="WhatsApp Session">
+        <header>
+          <button name="action_connect" type="object" string="Connect" class="btn-primary" invisible="state in ('connecting', 'qr', 'connected')"/>
+          <button name="action_refresh_status" type="object" string="Refresh Status"/>
+          <button name="action_disconnect" type="object" string="Disconnect" invisible="state == 'disconnected'"/>
+          <button name="action_reset_qr" type="object" string="Reset QR" invisible="state == 'disconnected'"/>
+        </header>
+        <sheet>
+          <group>
+            <group string="Session">
+              <field name="name"/>
+              <field name="company_id"/>
+              <field name="allow_all_companies"/>
+              <field name="message_type"/>
+              <field name="active"/>
+              <field name="state" widget="sultan_extensions.wa_session_poll"/>
+              <field name="requested_action" readonly="1"/>
+              <field name="phone_number"/>
+            </group>
+            <group string="Scan QR">
+              <field name="qr_image" widget="image" options="{'size': [260, 260]}"/>
+              <field name="last_error"/>
+            </group>
+          </group>
+          <group string="Send Test Message">
+            <field name="test_phone"/>
+            <field name="test_message"/>
+            <button name="action_send_test" type="object" string="Send Test Message" class="btn-primary" invisible="state != 'connected'"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
+  <record id="sale_order_whatsapp_button" model="ir.ui.view">
+    <field name="name">sale.order.form.sultan_whatsapp</field>
+    <field name="model">sale.order</field>
+    <field name="inherit_id" ref="sale.view_order_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//header" position="inside">
+        <button name="action_send_whatsapp" type="object" string="Send WhatsApp"/>
+      </xpath>
+    </field>
+  </record>
+
+  <record id="purchase_order_whatsapp_button" model="ir.ui.view">
+    <field name="name">purchase.order.form.sultan_whatsapp</field>
+    <field name="model">purchase.order</field>
+    <field name="inherit_id" ref="purchase.purchase_order_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//header" position="inside">
+        <button name="action_send_whatsapp" type="object" string="Send WhatsApp"/>
+      </xpath>
+    </field>
+  </record>
+
+  <record id="account_move_whatsapp_button" model="ir.ui.view">
+    <field name="name">account.move.form.sultan_whatsapp</field>
+    <field name="model">account.move</field>
+    <field name="inherit_id" ref="account.view_move_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//header" position="inside">
+        <button name="action_send_whatsapp" type="object" string="Send WhatsApp"/>
+      </xpath>
+    </field>
+  </record>
+
+  <record id="stock_picking_whatsapp_button" model="ir.ui.view">
+    <field name="name">stock.picking.form.sultan_whatsapp</field>
+    <field name="model">stock.picking</field>
+    <field name="inherit_id" ref="stock.view_picking_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//header" position="inside">
+        <button name="action_send_whatsapp" type="object" string="Send WhatsApp"/>
+      </xpath>
+    </field>
+  </record>
+
+  <record id="res_partner_whatsapp_button" model="ir.ui.view">
+    <field name="name">res.partner.form.sultan_whatsapp</field>
+    <field name="model">res.partner</field>
+    <field name="inherit_id" ref="base.partner_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//div[@name='button_box']" position="inside">
+        <button name="action_send_whatsapp" type="object" string="Send WhatsApp" class="oe_stat_button"/>
+      </xpath>
+    </field>
+  </record>
+
+  <record id="sultan_bank_import_batch_form" model="ir.ui.view">
+    <field name="name">sultan.bank.import.batch.form</field>
+    <field name="model">sultan.bank.import.batch</field>
+    <field name="arch" type="xml">
+      <form string="Bank Import Batch">
+        <sheet>
+          <group>
+            <field name="filename"/>
+            <field name="journal_id"/>
+            <field name="line_count"/>
+            <field name="state"/>
+            <field name="company_id"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
+  <record id="sultan_intercompany_transfer_form" model="ir.ui.view">
+    <field name="name">sultan.intercompany.transfer.form</field>
+    <field name="model">sultan.intercompany.transfer</field>
+    <field name="arch" type="xml">
+      <form string="Inter-Company Transfer">
+        <sheet>
+          <group>
+            <field name="name"/>
+            <field name="company_id"/>
+            <field name="source_company_id"/>
+            <field name="dest_company_id"/>
+            <field name="state"/>
+            <field name="note"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
+  <record id="sultan_stock_opname_form" model="ir.ui.view">
+    <field name="name">sultan.stock.opname.form</field>
+    <field name="model">sultan.stock.opname</field>
+    <field name="arch" type="xml">
+      <form string="Stock Opname">
+        <sheet>
+          <group>
+            <field name="reference"/>
+            <field name="company_id"/>
+            <field name="location_id"/>
+            <field name="product_id"/>
+            <field name="theoretical_qty"/>
+            <field name="counted_qty"/>
+            <field name="variance_qty"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
+  <record id="sultan_gl_restriction_form" model="ir.ui.view">
+    <field name="name">sultan.gl.restriction.form</field>
+    <field name="model">sultan.gl.restriction</field>
+    <field name="arch" type="xml">
+      <form string="GL Account Restriction">
+        <sheet>
+          <group>
+            <field name="name"/>
+            <field name="user_id"/>
+            <field name="allowed_account_ids" widget="many2many_tags"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
+  <record id="sultan_hidden_menu_form" model="ir.ui.view">
+    <field name="name">sultan.hidden.menu.form</field>
+    <field name="model">sultan.hidden.menu</field>
+    <field name="arch" type="xml">
+      <form string="Hidden Menu">
+        <sheet>
+          <group>
+            <field name="user_id"/>
+            <field name="menu_xml_id"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
+  <record id="sultan_smtp_route_form" model="ir.ui.view">
+    <field name="name">sultan.smtp.route.form</field>
+    <field name="model">sultan.smtp.route</field>
+    <field name="arch" type="xml">
+      <form string="Dynamic SMTP Route">
+        <sheet>
+          <group>
+            <field name="sender_domain"/>
+            <field name="smtp_host"/>
+            <field name="smtp_port"/>
+            <field name="priority"/>
+            <field name="active"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
+  <record id="sultan_whatsapp_log_action" model="ir.actions.act_window">
+    <field name="name">WhatsApp Logs</field>
+    <field name="res_model">sultan.whatsapp.log</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <record id="sultan_whatsapp_session_action" model="ir.actions.act_window">
+    <field name="name">WhatsApp Sessions</field>
+    <field name="res_model">sultan.whatsapp.session</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <record id="sultan_bank_import_batch_action" model="ir.actions.act_window">
+    <field name="name">Bank Import Batches</field>
+    <field name="res_model">sultan.bank.import.batch</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <record id="sultan_intercompany_transfer_action" model="ir.actions.act_window">
+    <field name="name">Inter-Company Transfers</field>
+    <field name="res_model">sultan.intercompany.transfer</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <record id="sultan_stock_opname_action" model="ir.actions.act_window">
+    <field name="name">Stock Opname</field>
+    <field name="res_model">sultan.stock.opname</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <record id="sultan_gl_restriction_action" model="ir.actions.act_window">
+    <field name="name">GL Account Restrictions</field>
+    <field name="res_model">sultan.gl.restriction</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <record id="sultan_hidden_menu_action" model="ir.actions.act_window">
+    <field name="name">Hidden Menus</field>
+    <field name="res_model">sultan.hidden.menu</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <record id="sultan_smtp_route_action" model="ir.actions.act_window">
+    <field name="name">Dynamic SMTP Routes</field>
+    <field name="res_model">sultan.smtp.route</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <menuitem
+    id="menu_sultan_whatsapp_log"
+    name="WhatsApp Logs"
+    parent="point_of_sale.menu_operations"
+    action="sultan_whatsapp_log_action"
+    groups="point_of_sale.group_cashier"
+    sequence="20"
+  />
+  <menuitem
+    id="menu_sultan_whatsapp_session"
+    name="WhatsApp Sessions"
+    parent="point_of_sale.menu_operations"
+    action="sultan_whatsapp_session_action"
+    groups="base.group_system"
+    sequence="21"
+  />
+  <menuitem
+    id="menu_sultan_bank_import_batch"
+    name="Bank Import Batches"
+    parent="account.menu_finance_entries"
+    action="sultan_bank_import_batch_action"
+    groups="account.group_account_user"
+    sequence="65"
+  />
+  <menuitem
+    id="menu_sultan_intercompany_transfer"
+    name="Inter-Company Transfers"
+    parent="stock.menu_stock_operations"
+    action="sultan_intercompany_transfer_action"
+    groups="stock.group_stock_user"
+    sequence="85"
+  />
+  <menuitem
+    id="menu_sultan_stock_opname"
+    name="Stock Opname"
+    parent="stock.menu_stock_operations"
+    action="sultan_stock_opname_action"
+    groups="stock.group_stock_user"
+    sequence="90"
+  />
+  <menuitem
+    id="menu_sultan_gl_restriction"
+    name="GL Account Restrictions"
+    parent="account.menu_finance_configuration"
+    action="sultan_gl_restriction_action"
+    groups="account.group_account_manager"
+    sequence="95"
+  />
+  <menuitem
+    id="menu_sultan_hidden_menu"
+    name="Hidden Menus"
+    parent="base.settings_people_menu"
+    action="sultan_hidden_menu_action"
+    groups="base.group_system"
+    sequence="40"
+  />
+  <record id="pos_config_form_extended_settings" model="ir.ui.view">
+    <field name="name">pos.config.form.extended_settings</field>
+    <field name="model">pos.config</field>
+    <field name="inherit_id" ref="point_of_sale.config_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//notebook" position="inside">
+        <page name="extended_pos_settings" string="Receipt &amp; Environment" groups="point_of_sale.group_manager">
+          <group>
+            <group string="Environment &amp; Testing Mode">
+              <field name="its_env_mode"/>
+              <field name="its_dev_wa_phone" invisible="its_env_mode != 'development'"/>
+            </group>
+            <group string="Receipt Options">
+              <field name="its_enable_custom_receipt_name"/>
+              <field name="its_custom_receipt_name" invisible="not its_enable_custom_receipt_name"/>
+              <field name="its_enable_id_date_format"/>
+              <field name="its_hide_zero_taxes"/>
+              <field name="its_hide_receipt_subtotal"/>
+              <field name="its_hide_receipt_qr_code"/>
+              <field name="receipt_header"/>
+              <field name="receipt_footer"/>
+            </group>
+          </group>
+          <group string="Close Register Options">
+            <group>
+              <field name="its_hide_close_register_cash_overview"/>
+              <field name="its_hide_close_register_non_cash_overview"/>
+              <field name="its_hide_close_register_non_cash"/>
+            </group>
+            <group>
+              <field name="its_hide_close_register_cash_copy"/>
+              <field name="its_hide_close_register_payment_delete"/>
+              <field name="its_merge_transactions_on_close"/>
+            </group>
+          </group>
+        </page>
+      </xpath>
+    </field>
+  </record>
+
+  <menuitem
+    id="menu_sultan_smtp_route"
+    name="Dynamic SMTP Routes"
+    parent="mail.technical_mail_menu"
+    action="sultan_smtp_route_action"
+    groups="base.group_system"
+    sequence="52"
+  />
+</erp>

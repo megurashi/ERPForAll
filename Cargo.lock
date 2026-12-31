@@ -1828,11 +1828,16 @@ dependencies = [
 name = "erp-addon-hr"
 version = "1.2.2"
 dependencies = [
+ "base64 0.23.1",
  "erp-addon-base",
  "erp-addon-mail",
  "erp-addon-web",
  "erp-addon-web-gantt",
  "erp-sdk",
+ "getrandom 0.4.3",
+ "pbkdf2",
+ "sha2 0.11.1",
+ "subtle",
  "toml 0.8.23",
  "tracing",
 ]
@@ -2009,6 +2014,8 @@ dependencies = [
 name = "erp-addon-point_of_sale"
 version = "1.2.2"
 dependencies = [
+ "erp-addon-hr",
+ "erp-addon-product",
  "erp-sdk",
 ]
 
@@ -2471,6 +2478,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "erp-addon-sultan_extensions"
+version = "1.2.2"
+dependencies = [
+ "erp-addon-account",
+ "erp-addon-base",
+ "erp-addon-point_of_sale",
+ "erp-addon-purchase",
+ "erp-addon-sale",
+ "erp-addon-stock",
+ "erp-sdk",
+]
+
+[[package]]
+name = "erp-addon-sultan_pos_wallet"
+version = "1.2.2"
+dependencies = [
+ "base64 0.23.1",
+ "erp-addon-base",
+ "erp-addon-point_of_sale",
+ "erp-addon-product",
+ "erp-sdk",
+ "getrandom 0.4.3",
+ "hmac",
+ "pbkdf2",
+ "sha2 0.11.1",
+ "subtle",
+]
+
+[[package]]
 name = "erp-addon-survey"
 version = "1.2.2"
 dependencies = [
@@ -2824,6 +2860,8 @@ dependencies = [
  "erp-addon-stock_fleet",
  "erp-addon-stock_landed_costs",
  "erp-addon-stock_sms",
+ "erp-addon-sultan_extensions",
+ "erp-addon-sultan_pos_wallet",
  "erp-addon-survey",
  "erp-addon-theme-office-blue",
  "erp-addon-trade_history_migration",

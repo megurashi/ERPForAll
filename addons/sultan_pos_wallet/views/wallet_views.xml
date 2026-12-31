@@ -1,0 +1,163 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<erp>
+  <record id="wallet_transaction_list" model="ir.ui.view">
+    <field name="name">wallet.transaction.list</field>
+    <field name="model">wallet.transaction</field>
+    <field name="arch" type="xml">
+      <list string="Wallet Transactions">
+        <field name="name"/>
+        <field name="customer_id"/>
+        <field name="tx_type"/>
+        <field name="pos_order"/>
+        <field name="amount"/>
+        <field name="signed_amount"/>
+        <field name="is_backend"/>
+        <field name="is_pos_topup"/>
+        <field name="company_id"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="wallet_transaction_form" model="ir.ui.view">
+    <field name="name">wallet.transaction.form</field>
+    <field name="model">wallet.transaction</field>
+    <field name="arch" type="xml">
+      <form string="Wallet Transaction">
+        <sheet>
+          <group>
+            <field name="name"/>
+            <field name="customer_id"/>
+            <field name="tx_type"/>
+            <field name="pos_order"/>
+            <field name="amount"/>
+            <field name="signed_amount"/>
+            <field name="currency"/>
+            <field name="company_id"/>
+            <field name="is_backend"/>
+            <field name="is_pos_topup"/>
+            <field name="description"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+  <record id="wallet_cashback_rule_list" model="ir.ui.view">
+    <field name="name">sultan.wallet.cashback.rule.list</field>
+    <field name="model">sultan.wallet.cashback.rule</field>
+    <field name="arch" type="xml">
+      <list string="Wallet Cashback Promo Rules">
+        <field name="name"/>
+        <field name="active"/>
+        <field name="pos_config_id"/>
+        <field name="min_spend"/>
+        <field name="cashback_percent"/>
+        <field name="max_cashback"/>
+        <field name="date_start"/>
+        <field name="date_end"/>
+      </list>
+    </field>
+  </record>
+
+  <record id="wallet_cashback_rule_form" model="ir.ui.view">
+    <field name="name">sultan.wallet.cashback.rule.form</field>
+    <field name="model">sultan.wallet.cashback.rule</field>
+    <field name="arch" type="xml">
+      <form string="Wallet Cashback Promo Rule">
+        <sheet>
+          <group>
+            <field name="name"/>
+            <field name="active"/>
+            <field name="company_id"/>
+            <field name="pos_config_id"/>
+            <field name="min_spend"/>
+            <field name="cashback_percent"/>
+            <field name="max_cashback"/>
+            <field name="date_start"/>
+            <field name="date_end"/>
+            <field name="exclude_wallet_payment"/>
+          </group>
+        </sheet>
+      </form>
+    </field>
+  </record>
+
+  <record id="partner_form_wallet" model="ir.ui.view">
+    <field name="name">res.partner.form.sultan_wallet</field>
+    <field name="model">res.partner</field>
+    <field name="inherit_id" ref="base.partner_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//notebook" position="inside">
+        <page name="sultan_wallet" string="Customer Wallet">
+          <group>
+            <field name="wallet_balance" readonly="1"/>
+            <field name="is_member_active" readonly="1"/>
+          </group>
+        </page>
+      </xpath>
+    </field>
+  </record>
+
+  <record id="pos_config_form_wallet" model="ir.ui.view">
+    <field name="name">pos.config.form.sultan_wallet</field>
+    <field name="model">pos.config</field>
+    <field name="inherit_id" ref="point_of_sale.config_form"/>
+    <field name="arch" type="xml">
+      <xpath expr="//notebook" position="inside">
+        <page name="sultan_wallet" string="Customer Wallet" groups="point_of_sale.group_manager">
+          <group>
+            <field name="deposit_product_id"/>
+            <field name="its_show_remaining_wallet_balance"/>
+            <field name="its_hide_wallet_payment_line"/>
+            <field name="its_bypass_wallet_pin" groups="point_of_sale.group_manager"/>
+          </group>
+        </page>
+      </xpath>
+    </field>
+  </record>
+
+  <record id="wallet_transaction_action" model="ir.actions.act_window">
+    <field name="name">Wallet Transactions</field>
+    <field name="res_model">wallet.transaction</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <record id="wallet_cashback_rule_action" model="ir.actions.act_window">
+    <field name="name">Wallet Cashback Rules</field>
+    <field name="res_model">sultan.wallet.cashback.rule</field>
+    <field name="view_mode">list,form</field>
+  </record>
+
+  <menuitem
+    id="menu_pos_wallet_transactions"
+    name="Wallet Transactions"
+    parent="point_of_sale.menu_operations"
+    action="wallet_transaction_action"
+    groups="point_of_sale.group_cashier"
+    sequence="10"
+  />
+  <menuitem
+    id="menu_pos_wallet_cashback_rules"
+    name="Wallet Cashback Rules"
+    parent="point_of_sale.menu_configuration"
+    action="wallet_cashback_rule_action"
+    groups="point_of_sale.group_manager"
+    sequence="20"
+  />
+  <menuitem
+    id="menu_account_wallet_transactions"
+    name="Wallet Transactions"
+    parent="account.menu_finance_entries"
+    action="wallet_transaction_action"
+    groups="account.group_account_readonly"
+    sequence="60"
+  />
+  <menuitem
+    id="menu_account_wallet_cashback_rules"
+    name="Wallet Cashback Rules"
+    parent="account.menu_finance_configuration"
+    action="wallet_cashback_rule_action"
+    groups="account.group_account_manager"
+    sequence="90"
+  />
+</erp>

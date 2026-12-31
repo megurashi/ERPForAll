@@ -165,6 +165,7 @@ impl Cart {
                 "invoice",
                 "catalog_id",
                 "expected_total",
+                "wallet_pin",
                 "expected_cash_rounding",
             ],
         )?;
@@ -213,6 +214,9 @@ impl Cart {
         }
         if !j["invoice"].is_null() && !j["invoice"].is_boolean() {
             return Err(invalid("Invoice must be a boolean."));
+        }
+        if !j["wallet_pin"].is_null() && !j["wallet_pin"].as_str().is_some_and(|s| s.len() <= 32) {
+            return Err(invalid("Invalid customer wallet PIN."));
         }
         Ok(())
     }

@@ -1,0 +1,9 @@
+name = "Sultan ERP Extensions"
+summary = "Ports the remaining 9 custom its-odoo modules to ERPForAll"
+description = "Includes POS extended settings, WhatsApp log/formatter, bank CSV import parser, global discount, intercompany stock transfer, stock opname, GL account restriction, per-user hidden menus, and dynamic SMTP routing."
+version = "1.2.0"
+license = "MIT OR Apache-2.0"
+author = "Sultan"
+category = "Customizations"
+depends = ["base", "point_of_sale", "sale", "purchase", "stock", "account", "mail"]
+data = ["security/ir.access.csv", "views/sultan_views.xml"]

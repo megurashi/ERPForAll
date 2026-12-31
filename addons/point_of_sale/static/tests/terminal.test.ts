@@ -666,6 +666,769 @@ test("retail stepper keeps rapid taps and compact navigation exposes its state",
   }
 });
 
+test("customer wallet balance displays on attach, sends wallet_pin on pay, and refreshes from remaining_wallet_balance", async () => {
+  const host = document.createElement("main");
+  const controls = document.createElement("div");
+  document.body.append(controls, host);
+
+  let lastSubmitBody: Record<string, unknown> | null = null;
+  let partnerFieldsRequested: string[] = [];
+
+  const sessionRow = {
+    id: 31,
+    name: "CB1 Shift Pagi",
+    config_id: [7, "CB1"],
+    company_id: [10, "PT Sultan"],
+    cashier_id: [5, "Kasir"],
+    currency_id: [12, "IDR"],
+    state: "open",
+    starts_at: "2026-12-22 08:00:00",
+    ends_at: "2026-12-22 17:00:00",
+    opening_cash: "200000",
+    counted_cash: "0",
+    expected_cash: "0",
+    cash_difference: "0",
+    sales: "0",
+    refunds: "0",
+    closing_note: "",
+    closing_journal_id: null,
+  };
+
+  const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    const ok = (data: unknown) => new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
+
+    if (path.endsWith("/pos.config/search_read")) {
+      return ok([{
+        id: 7, name: "CB1", code: "CB1",
+        company_id: [10, "PT Sultan"], currency_id: [12, "IDR"],
+        membership_program_id: null, cash_tolerance: "1000",
+        shift_status: "Open", shift_cashier_id: [5, "Kasir"],
+        shift_sales: "0", shift_refunds: "0", last_variance: "0",
+      }]);
+    }
+    if (path.endsWith("/pos.session/search_read")) return ok([sessionRow]);
+    if (path.endsWith("/res.currency/read")) return ok([{ id: 12, symbol: "Rp", position: "before" }]);
+    if (path.endsWith("/pos.session/catalog_v2")) {
+      return ok({
+        ...JAKARTA_CATALOG_FIXTURE,
+        payment_methods: [
+          ...JAKARTA_CATALOG_FIXTURE.payment_methods,
+          { id: 99, code: "WALLET", name: "Saldo Wallet", kind: "bank", is_wallet_journal: true },
+        ],
+        sultan_settings: {
+          deposit_product_id: 5,
+          its_show_remaining_wallet_balance: true,
+          its_hide_wallet_payment_line: false,
+          its_hide_close_register_cash_overview: false,
+          its_hide_close_register_non_cash_overview: false,
+          its_hide_close_register_non_cash: false,
+          its_hide_close_register_cash_copy: false,
+          its_hide_close_register_payment_delete: false,
+          its_enable_id_date_format: true,
+          its_hide_zero_taxes: false,
+          its_enable_custom_receipt_name: false,
+          its_custom_receipt_name: null,
+          its_hide_receipt_subtotal: false,
+          its_hide_receipt_qr_code: false,
+        },
+      });
+    }
+    if (path.endsWith("/pos.session/quote_v1")) return ok(JAKARTA_QUOTE_FIXTURE);
+    if (path.endsWith("/res.partner/search_read")) {
+      partnerFieldsRequested = body["fields"] as string[];
+      return ok([
+        {
+          id: 193,
+          name: "Customer A",
+          phone: "0812345",
+          email: "customer@example.com",
+          wallet_balance: "150000",
+          is_member_active: true,
+        },
+      ]);
+    }
+    if (path.endsWith("/pos.session/submit_v1")) {
+      lastSubmitBody = JSON.parse(String(body["payload"])) as Record<string, unknown>;
+      return ok({
+        ...JAKARTA_SUBMIT_FIXTURE,
+        remaining_wallet_balance: "60000",
+      });
+    }
+    if (path.endsWith("/pos.order/receipt_v1")) {
+      return ok({
+        ...JAKARTA_RECEIPT_FIXTURE,
+        payments: [{ method_id: 99, amount: "90000" }],
+      });
+    }
+    throw new Error(`Unhandled RPC ${path}`);
+  });
+
+  const tasks: Promise<unknown>[] = [];
+  const env = {
+    host,
+    panel: document.createElement("div"),
+    controls,
+    rpc: new RpcClient(fetcher, () => {}),
+    companies: [{ id: 10, name: "PT Sultan" }],
+    userId: 5,
+    currentCompanyId: 10,
+    editorLocale: { lang: "en_US", tz: "Asia/Jakarta" },
+    action: {
+      id: 1,
+      name: "POS Terminal",
+      tag: "point_of_sale.terminal",
+      params: { can_returns: true, can_manager: true, can_member_service: false, restaurant_installed: false },
+    },
+    restored: null,
+    run: (job: () => Promise<void>) => { tasks.push(job()); },
+    notice: vi.fn(),
+    open: vi.fn(async () => {}),
+    openAction: vi.fn(async () => {}),
+    openMenuAction: vi.fn(async () => {}),
+  } as unknown as ClientActionEnvironment;
+
+  const storage = new MemoryPosStorage(true);
+  const bridge = new MockDeviceBridge();
+  const handle = await terminal(env, { storage, bridge, initialOnline: true });
+
+  const flush = async () => {
+    await Promise.all(tasks.splice(0, tasks.length));
+    await new Promise(r => setTimeout(r, 150));
+    await Promise.all(tasks.splice(0, tasks.length));
+  };
+  const findBtn = (label: string) => {
+    const b = [...host.querySelectorAll("button")].find(btn => btn.textContent?.includes(label));
+    expect(b, `button "${label}"`).toBeDefined();
+    return b!;
+  };
+
+  try {
+    findBtn("Resume Shift").click();
+    await flush();
+
+    bridge.emitScan({ device_id: "usb-1", scan_event_id: "w1", value: "8990000000018" });
+    await flush();
+
+    host.querySelector<HTMLElement>(".pos-cart-extras summary")!.click();
+    const custInput = host.querySelector<HTMLInputElement>('input[placeholder*="member"]')!;
+    custInput.value = "Customer A";
+    findBtn("Customer").click();
+    await flush();
+
+    expect(partnerFieldsRequested).toContain("wallet_balance");
+    expect(partnerFieldsRequested).toContain("is_member_active");
+    expect(partnerFieldsRequested).not.toContain("wallet_pin");
+    expect(host.textContent).toContain("Saldo: Rp150,000");
+
+    findBtn("Customer A").click();
+    await flush();
+    expect(host.textContent).toContain("Saldo: Rp150,000");
+
+    findBtn("Pay Rp90,000").click();
+    await flush();
+    expect(host.textContent).toContain("Saldo: Rp150,000");
+
+    findBtn("Saldo Wallet").click();
+    const pinInput = host.querySelector<HTMLInputElement>('input[placeholder="Masukkan PIN"]')!;
+    pinInput.value = "311212";
+    pinInput.dispatchEvent(new Event("input"));
+    findBtn("Add Tender").click();
+    await flush();
+
+    findBtn("Receive Rp90,000").click();
+    await flush();
+
+    expect(lastSubmitBody?.["wallet_pin"]).toBe("311212");
+    expect(host.textContent).toContain("Saldo: Rp60,000");
+    expect(host.textContent).toContain("Sisa Saldo");
+  } finally {
+    handle.dispose();
+  }
+});
+
+test("wallet PIN bypass mode hides PIN input, shows warning banner, and submits without wallet_pin", async () => {
+  const host = document.createElement("main");
+  const controls = document.createElement("div");
+  document.body.append(controls, host);
+
+  let lastSubmitBody: Record<string, unknown> | null = null;
+  const sessionRow = {
+    id: 503,
+    name: "CB1/00010",
+    config_id: [7, "CB1"],
+    company_id: [10, "PT Sultan"],
+    cashier_id: [5, "Kasir"],
+    currency_id: [12, "IDR"],
+    state: "open",
+    starts_at: "2026-12-30 08:00:00",
+    ends_at: "2026-12-30 17:00:00",
+    opening_cash: "200000",
+    counted_cash: "0",
+    expected_cash: "0",
+    cash_difference: "0",
+    sales: "0",
+    refunds: "0",
+    closing_note: "",
+    closing_journal_id: null,
+  };
+
+  const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    const ok = (data: unknown) => new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
+
+    if (path.endsWith("/pos.config/search_read")) {
+      return ok([{
+        id: 7, name: "CB1", code: "CB1",
+        company_id: [10, "PT Sultan"], currency_id: [12, "IDR"],
+        membership_program_id: null, cash_tolerance: "1000",
+        shift_status: "Open", shift_cashier_id: [5, "Kasir"],
+        shift_sales: "0", shift_refunds: "0", last_variance: "0",
+      }]);
+    }
+    if (path.endsWith("/pos.session/search_read")) return ok([sessionRow]);
+    if (path.endsWith("/res.currency/read")) return ok([{ id: 12, symbol: "Rp", position: "before" }]);
+    if (path.endsWith("/pos.session/catalog_v2")) {
+      return ok({
+        ...JAKARTA_CATALOG_FIXTURE,
+        payment_methods: [
+          ...JAKARTA_CATALOG_FIXTURE.payment_methods,
+          { id: 99, code: "WALLET", name: "Saldo Wallet", kind: "bank", is_wallet_journal: true },
+        ],
+        sultan_settings: {
+          deposit_product_id: 5,
+          its_show_remaining_wallet_balance: true,
+          its_hide_wallet_payment_line: false,
+          its_bypass_wallet_pin: true,
+        },
+      });
+    }
+    if (path.endsWith("/pos.session/quote_v1")) return ok(JAKARTA_QUOTE_FIXTURE);
+    if (path.endsWith("/res.partner/search_read")) {
+      return ok([
+        {
+          id: 193,
+          name: "Customer A",
+          phone: "+62 813-9932-5145",
+          email: "customer@example.com",
+          wallet_balance: "205000",
+          is_member_active: true,
+        },
+      ]);
+    }
+    if (path.endsWith("/pos.session/submit_v1")) {
+      lastSubmitBody = JSON.parse(String(body["payload"])) as Record<string, unknown>;
+      return ok({
+        ...JAKARTA_SUBMIT_FIXTURE,
+        remaining_wallet_balance: "115000",
+      });
+    }
+    if (path.endsWith("/pos.order/receipt_v1")) {
+      return ok({
+        ...JAKARTA_RECEIPT_FIXTURE,
+        payments: [{ method_id: 99, amount: "90000" }],
+      });
+    }
+    throw new Error(`Unhandled RPC ${path}`);
+  });
+
+  const tasks: Promise<unknown>[] = [];
+  const env = {
+    host,
+    panel: document.createElement("div"),
+    controls,
+    rpc: new RpcClient(fetcher, () => {}),
+    companies: [{ id: 10, name: "PT Sultan" }],
+    userId: 5,
+    currentCompanyId: 10,
+    editorLocale: { lang: "en_US", tz: "Asia/Jakarta" },
+    action: {
+      id: 1,
+      name: "POS Terminal",
+      tag: "point_of_sale.terminal",
+      params: { can_returns: true, can_manager: true, can_member_service: false, restaurant_installed: false },
+    },
+    restored: null,
+    run: (job: () => Promise<void>) => { tasks.push(job()); },
+    notice: vi.fn(),
+    open: vi.fn(async () => {}),
+    openAction: vi.fn(async () => {}),
+    openMenuAction: vi.fn(async () => {}),
+  } as unknown as ClientActionEnvironment;
+
+  const storage = new MemoryPosStorage(true);
+  const bridge = new MockDeviceBridge();
+  const handle = await terminal(env, { storage, bridge, initialOnline: true });
+
+  const flush = async () => {
+    await Promise.all(tasks.splice(0, tasks.length));
+    await new Promise(r => setTimeout(r, 150));
+    await Promise.all(tasks.splice(0, tasks.length));
+  };
+  const findBtn = (label: string) => {
+    const b = [...host.querySelectorAll("button")].find(btn => btn.textContent?.includes(label));
+    expect(b, `button "${label}"`).toBeDefined();
+    return b!;
+  };
+
+  try {
+    findBtn("Resume Shift").click();
+    await flush();
+
+    bridge.emitScan({ device_id: "usb-1", scan_event_id: "wb1", value: "8990000000018" });
+    await flush();
+
+    host.querySelector<HTMLElement>(".pos-cart-extras summary")!.click();
+    const custInput = host.querySelector<HTMLInputElement>('input[placeholder*="member"]')!;
+    custInput.value = "Customer A";
+    findBtn("Customer").click();
+    await flush();
+    findBtn("Customer A").click();
+    await flush();
+
+    findBtn("Pay Rp90,000").click();
+    await flush();
+
+    findBtn("Saldo Wallet").click();
+    expect(host.querySelector('input[placeholder="Masukkan PIN"]')).toBeNull();
+    expect(host.textContent).toContain("Mode Uji Coba: Bypass PIN Saldo Aktif");
+
+    findBtn("Add Tender").click();
+    await flush();
+    findBtn("Receive Rp90,000").click();
+    await flush();
+
+    expect(lastSubmitBody?.["wallet_pin"]).toBeUndefined();
+    expect(host.textContent).toContain("Saldo: Rp115,000");
+  } finally {
+    handle.dispose();
+  }
+});
+
+test("POS instant open, ambiguous PIN disambiguation, crew handover without closing petty cash, role gating, and merge-on-close", async () => {
+  const host = document.createElement("main");
+  const controls = document.createElement("div");
+  document.body.append(controls, host);
+
+  let sessionState: "none" | "open" | "closed" = "none";
+  let activeEmp: [number, string] = [2, "Cashier A"];
+  let activeRole: "basic" | "advanced" = "basic";
+  let openingCashRecorded = "0";
+  let openingNoteRecorded = "";
+  let closeCalls = 0;
+  let lastOrderEmpName = "";
+
+  const currentSession = () => ({
+    id: 501,
+    name: "POS/CB1/instant",
+    config_id: [1, "CB1"],
+    company_id: [34, "Sultan"],
+    cashier_id: [8, "Manager A"],
+    employee_id: activeEmp,
+    active_employee_name: activeEmp[1],
+    employee_role: activeRole,
+    currency_id: [12, "IDR"],
+    state: sessionState === "closed" ? "closed" : "open",
+    starts_at: "2026-12-26 08:00:00",
+    ends_at: "2026-12-26 20:00:00",
+    opening_cash: openingCashRecorded,
+    opening_note: openingNoteRecorded,
+    counted_cash: sessionState === "closed" ? "190000" : "0",
+    expected_cash: sessionState === "closed" ? "190000" : "0",
+    cash_difference: "0",
+    sales: "100000",
+    refunds: "10000",
+    closing_note: "",
+    closing_journal_id: null,
+  });
+
+  const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    const ok = (data: unknown) => new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
+
+    if (path.endsWith("/pos.config/search_read")) {
+      return ok([{
+        id: 1, name: "CB1", code: "CB1",
+        company_id: [34, "Sultan"], currency_id: [12, "IDR"],
+        membership_program_id: null, cash_tolerance: "1000",
+        shift_status: sessionState === "open" ? "Open" : "No shift",
+        shift_cashier_id: sessionState === "open" ? [8, "Manager A"] : null,
+        shift_sales: "0", shift_refunds: "0", last_variance: "0",
+        module_pos_hr: true, cash_control: true,
+        printer_profile: "pos80-standard", printer_width_mm: 80,
+        printer_transport: "auto", printer_bridge_url: "http://127.0.0.1:19100",
+      }]);
+    }
+    if (path.endsWith("/pos.session/search_read")) {
+      // Confirm non-manager does NOT filter by cashier_id when module_pos_hr is enabled
+      expect(JSON.stringify(body.domain)).not.toContain("cashier_id");
+      return ok(sessionState === "none" ? [] : [currentSession()]);
+    }
+    if (path.endsWith("/pos.config/resolve_employee_pin_v1")) {
+      const pin = String(body["employee_pin"]);
+      if (pin === "9011") {
+        return ok({
+          status: "ambiguous",
+          employees: [
+            { id: 2, name: "Cashier A", role: "basic" },
+            { id: 3, name: "Silva", role: "basic" },
+          ],
+        });
+      }
+      if (pin === "9022") {
+        return ok({ status: "unique", employee: { id: 10, name: "Cashier B", role: "advanced" } });
+      }
+      return ok({ status: "none" });
+    }
+    if (path.endsWith("/pos.config/instant_open_v1")) {
+      sessionState = "open";
+      activeEmp = [2, "Cashier A"];
+      activeRole = "basic";
+      openingCashRecorded = String(body["opening_cash"]);
+      openingNoteRecorded = String(body["opening_note"]);
+      return ok(currentSession());
+    }
+    if (path.endsWith("/pos.session/switch_cashier_v1")) {
+      if (body["employee_id"] === 10) {
+        activeEmp = [10, "Cashier B"];
+        activeRole = "advanced";
+      } else {
+        activeEmp = [3, "Silva"];
+        activeRole = "basic";
+      }
+      return ok({
+        session_id: 501,
+        employee_id: activeEmp[0],
+        employee_name: activeEmp[1],
+        role: activeRole,
+      });
+    }
+    if (path.endsWith("/res.currency/read")) return ok([{ id: 12, symbol: "Rp", position: "before" }]);
+    if (path.endsWith("/pos.session/catalog_v2")) {
+      return ok({
+        ...JAKARTA_CATALOG_FIXTURE,
+        sultan_settings: {
+          its_merge_transactions_on_close: true,
+          its_hide_close_register_cash_overview: false,
+          its_hide_close_register_non_cash_overview: false,
+          its_hide_close_register_non_cash: false,
+        },
+      });
+    }
+    if (path.endsWith("/pos.session/quote_v1")) return ok(JAKARTA_QUOTE_FIXTURE);
+    if (path.endsWith("/pos.session/submit_v1")) {
+      lastOrderEmpName = activeEmp[1];
+      return ok(JAKARTA_SUBMIT_FIXTURE);
+    }
+    if (path.endsWith("/pos.order/receipt_v1")) {
+      return ok({ ...JAKARTA_RECEIPT_FIXTURE, employee_id: activeEmp[0], employee_name: lastOrderEmpName });
+    }
+    if (path.endsWith("/pos.session/read")) return ok([currentSession()]);
+    if (path.endsWith("/pos.cash.event/search_read")) return ok([]);
+    if (path.endsWith("/pos.session/close_v1")) {
+      closeCalls++;
+      sessionState = "closed";
+      return ok(null);
+    }
+    throw new Error(`Unhandled RPC ${path}`);
+  });
+
+  const tasks: Promise<unknown>[] = [];
+  const env = {
+    host,
+    panel: document.createElement("div"),
+    controls,
+    rpc: new RpcClient(fetcher, () => {}),
+    companies: [{ id: 34, name: "Sultan" }],
+    userId: 8,
+    currentCompanyId: 34,
+    editorLocale: { lang: "en_US", tz: "Asia/Jakarta" },
+    action: {
+      id: 1,
+      name: "POS Terminal",
+      tag: "point_of_sale.terminal",
+      params: { can_returns: true, can_manager: false, can_member_service: false, restaurant_installed: false },
+    },
+    restored: null,
+    run: (job: () => Promise<void>) => { tasks.push(job()); },
+    notice: vi.fn(),
+    open: vi.fn(async () => {}),
+    openAction: vi.fn(async () => {}),
+    openMenuAction: vi.fn(async () => {}),
+  } as unknown as ClientActionEnvironment;
+
+  const storage = new MemoryPosStorage(true);
+  const bridge = new MockDeviceBridge();
+  const handle = await terminal(env, { storage, bridge, initialOnline: true });
+
+  const flush = async () => {
+    await Promise.all(tasks.splice(0, tasks.length));
+    await new Promise(r => setTimeout(r, 150));
+    await Promise.all(tasks.splice(0, tasks.length));
+  };
+  const findBtn = (label: string) => {
+    const b = [...host.querySelectorAll("button")].find(btn => btn.textContent?.includes(label));
+    expect(b, `button "${label}"`).toBeDefined();
+    return b!;
+  };
+
+  try {
+    // 1. Cashier (can_manager=false) sees Open Register button directly
+    findBtn("Open Register").click();
+    await flush();
+
+    // Opening modal has Employee PIN + Opening cash + Opening note
+    const dialog = host.querySelector<HTMLFormElement>('[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.querySelector('[data-pos-auth-cash]')).not.toBeNull();
+    const pinIn = dialog.querySelector<HTMLInputElement>('[data-pos-auth-pin]')!;
+    pinIn.value = "9011";
+    pinIn.dispatchEvent(new Event("input"));
+    const cashIn = dialog.querySelector<HTMLInputElement>('[data-pos-auth-cash]')!;
+    cashIn.value = "100000";
+    cashIn.dispatchEvent(new Event("input"));
+    const noteIn = dialog.querySelector<HTMLTextAreaElement>('[data-pos-auth-note]')!;
+    noteIn.value = "Opening float";
+    noteIn.dispatchEvent(new Event("input"));
+    dialog.querySelector<HTMLButtonElement>('[data-pos-auth-submit]')!.click();
+    await flush();
+
+    // Ambiguous PIN triggers disambiguation selector
+    const empSel = host.querySelector<HTMLSelectElement>('[data-pos-auth-employee]')!;
+    expect(empSel).not.toBeNull();
+    empSel.value = "2";
+    empSel.dispatchEvent(new Event("change"));
+    host.querySelector<HTMLButtonElement>('[data-pos-auth-submit]')!.click();
+    await flush();
+
+    expect(sessionState).toBe("open");
+    expect(openingCashRecorded).toBe("100000");
+    expect(openingNoteRecorded).toBe("Opening float");
+    expect(host.querySelector(".pos-topbar")?.textContent).toContain("Cashier A");
+    // Basic employee cannot see Returns tab even though can_returns=true
+    expect([...host.querySelectorAll(".pos-segmented button")].some(b => b.textContent?.includes("Returns"))).toBe(false);
+
+    // 2. Switch Crew prompts PIN ONLY (no opening cash, no closing petty cash, no close_v1)
+    findBtn("Switch Crew").click();
+    await flush();
+    const switchDialog = host.querySelector<HTMLFormElement>('[role="dialog"]')!;
+    expect(switchDialog.querySelector('[data-pos-auth-cash]')).toBeNull();
+    expect(switchDialog.textContent).not.toContain("Counted cash");
+    const switchPin = switchDialog.querySelector<HTMLInputElement>('[data-pos-auth-pin]')!;
+    switchPin.value = "9022";
+    switchPin.dispatchEvent(new Event("input"));
+    switchDialog.querySelector<HTMLButtonElement>('[data-pos-auth-submit]')!.click();
+    await flush();
+
+    expect(closeCalls).toBe(0);
+    expect(sessionState).toBe("open");
+    expect(host.querySelector(".pos-topbar")?.textContent).toContain("Cashier B");
+    // Advanced employee unlocks Returns tab
+    expect([...host.querySelectorAll(".pos-segmented button")].some(b => b.textContent?.includes("Returns"))).toBe(true);
+
+    // 3. Sale records active employee on receipt
+    bridge.emitScan({ device_id: "usb-1", scan_event_id: "hr-1", value: "8990000000018" });
+    await flush();
+    findBtn("Pay Rp90,000").click();
+    await flush();
+    findBtn("Add Tender").click();
+    await flush();
+    findBtn("Receive Rp90,000").click();
+    await flush();
+    expect(host.textContent).toContain("Cashier: Cashier B");
+
+    // 4. Genuine close in Cash & Close prompts Counted cash and respects its_merge_transactions_on_close
+    findBtn("Cash & Close").click();
+    await flush();
+    expect(host.textContent).toContain("Net Transactions");
+    expect(host.textContent).not.toContain("Refunds");
+    const countedInput = host.querySelector<HTMLInputElement>('input[placeholder="Counted cash"]')!;
+    countedInput.value = "190000";
+    countedInput.dispatchEvent(new Event("input"));
+    const closeBtns = [...host.querySelectorAll("button")].filter(b => b.textContent?.trim() === "Close Shift");
+    closeBtns.at(-1)!.click();
+    await flush();
+    expect(closeCalls).toBe(1);
+    expect(sessionState).toBe("closed");
+
+    // 5. Switch register + Resume Shift on open HR register prompts PIN only (no petty cash)
+    sessionState = "open";
+    findBtn("Switch register").click();
+    await flush();
+    findBtn("Resume Shift").click();
+    await flush();
+    const resumeDialog = host.querySelector<HTMLFormElement>('[role="dialog"]')!;
+    expect(resumeDialog.querySelector('[data-pos-auth-cash]')).toBeNull();
+    expect(resumeDialog.textContent).not.toContain("Counted cash");
+  } finally {
+    handle.dispose();
+  }
+});
+
+test("Devices tab integrates CompositePosDeviceBridge POS80 profile, Test Connection, and Test Print", async () => {
+  localStorage.clear();
+  const host = document.createElement("main");
+  const controls = document.createElement("div");
+  document.body.append(controls, host);
+
+  const sessionRow = {
+    id: 601,
+    name: "POS/CB1/devices",
+    config_id: [1, "CB1"],
+    company_id: [34, "Sultan"],
+    cashier_id: [8, "Manager A"],
+    employee_id: [2, "Cashier A"],
+    active_employee_name: "Cashier A",
+    employee_role: "basic",
+    currency_id: [12, "IDR"],
+    state: "open",
+    starts_at: "2026-12-26 08:00:00",
+    ends_at: "2026-12-26 20:00:00",
+    opening_cash: "100000",
+    opening_note: "",
+    counted_cash: "0",
+    expected_cash: "0",
+    cash_difference: "0",
+    sales: "0",
+    refunds: "0",
+    closing_note: "",
+    closing_journal_id: null,
+  };
+
+  const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+    const path = String(input);
+    const ok = (data: unknown) => new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
+    if (path.endsWith("/pos.config/search_read")) {
+      return ok([{
+        id: 1, name: "CB1", code: "CB1",
+        company_id: [34, "Sultan"], currency_id: [12, "IDR"],
+        membership_program_id: null, cash_tolerance: "1000",
+        shift_status: "Open", shift_cashier_id: [8, "Manager A"],
+        shift_sales: "0", shift_refunds: "0", last_variance: "0",
+        module_pos_hr: false, cash_control: true,
+        printer_profile: "pos80-standard", printer_width_mm: 80,
+        printer_transport: "local_bridge", printer_bridge_url: "http://127.0.0.1:19100",
+      }]);
+    }
+    if (path.endsWith("/pos.session/search_read")) return ok([sessionRow]);
+    if (path.endsWith("/res.currency/read")) return ok([{ id: 12, symbol: "Rp", position: "before" }]);
+    if (path.endsWith("/pos.session/catalog_v2")) return ok(JAKARTA_CATALOG_FIXTURE);
+    throw new Error(`Unhandled RPC ${path}`);
+  });
+
+  const bridgeRequests: { url: string; method: string; body?: Record<string, unknown> }[] = [];
+  const { CompositePosDeviceBridge, LocalBridgePrinterTransport } = await import("../src/devices.js");
+  const localBridge = new LocalBridgePrinterTransport({
+    fetchFn: async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      bridgeRequests.push({ url, method, ...(parsedBody ? { body: parsedBody } : {}) });
+      if (url.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            backend: "mock",
+            printer: { id: "pos80-bridge", name: "POS80 Local Helper", width_mm: 80, connected: true, paper_status: "ok" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/test-connection")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            connected: true,
+            printer_id: "pos80-bridge",
+            printer_name: "POS80 Local Helper",
+            message: "Bridge probe OK",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/print")) {
+        return new Response(
+          JSON.stringify({ ok: true, status: "confirmed", open_drawer_executed: false }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected bridge call ${url}`);
+    },
+  });
+  const composite = new CompositePosDeviceBridge({ localBridge });
+
+  const tasks: Promise<unknown>[] = [];
+  const env = {
+    host,
+    panel: document.createElement("div"),
+    controls,
+    rpc: new RpcClient(fetcher, () => {}),
+    companies: [{ id: 34, name: "Sultan" }],
+    userId: 8,
+    currentCompanyId: 34,
+    editorLocale: { lang: "en_US", tz: "Asia/Jakarta" },
+    action: {
+      id: 1,
+      name: "POS Terminal",
+      tag: "point_of_sale.terminal",
+      params: { can_returns: true, can_manager: false, can_member_service: false, restaurant_installed: false },
+    },
+    restored: null,
+    run: (job: () => Promise<void>) => { tasks.push(job()); },
+    notice: vi.fn(),
+    open: vi.fn(async () => {}),
+    openAction: vi.fn(async () => {}),
+    openMenuAction: vi.fn(async () => {}),
+  } as unknown as ClientActionEnvironment;
+
+  const storage = new MemoryPosStorage(true);
+  const handle = await terminal(env, { storage, bridge: composite, initialOnline: true });
+
+  const flush = async () => {
+    await Promise.all(tasks.splice(0, tasks.length));
+    await new Promise(r => setTimeout(r, 150));
+    await Promise.all(tasks.splice(0, tasks.length));
+  };
+  const findBtn = (label: string) => {
+    const b = [...host.querySelectorAll("button")].find(btn => btn.textContent?.includes(label));
+    expect(b, `button "${label}"`).toBeDefined();
+    return b!;
+  };
+
+  try {
+    findBtn("Resume Shift").click();
+    await flush();
+
+    // Synced profile from register
+    expect(composite.getProfile().profileId).toBe("pos80-standard");
+    expect(composite.getProfile().transport).toBe("local_bridge");
+
+    findBtn("Devices").click();
+    await flush();
+
+    expect(host.textContent).toContain("POS80 Thermal 80mm (ESC/POS)");
+    expect(host.textContent).toContain("POS80 Local Helper");
+
+    findBtn("Test Connection").click();
+    await flush();
+    expect(host.textContent).toContain("Bridge probe OK");
+
+    findBtn("Test Print").click();
+    await flush();
+    const printCall = bridgeRequests.find(r => r.url.endsWith("/print"));
+    expect(printCall).toBeDefined();
+    expect(printCall?.body?.["copy_status"]).toBe("test");
+    expect(printCall?.body?.["open_drawer"]).toBe(false);
+    expect(host.textContent).toContain("test #test (test)");
+    expect(host.textContent).toContain("confirmed");
+  } finally {
+    handle.dispose();
+  }
+});
+
 type Shift = Awaited<ReturnType<typeof openTestShift>>;
 
 const scan = async (shift: Shift, id: string, value = "8990000000018") => {
@@ -1035,6 +1798,123 @@ test("the shift closes only after its paid receipts arrived in ERP", async () =>
     await closeShift(shift);
     expect((await shift.storage.getQueue(partition))[0]?.status).toBe("acknowledged");
     expect(shift.closeCalled).toBe(true);
+  } finally {
+    shift.handle.dispose();
+  }
+});
+
+test("hierarchical POS categories filter catalog products while search stays cross-category", async () => {
+  const categorizedCatalog = {
+    ...JAKARTA_CATALOG_FIXTURE,
+    categories: [
+      { id: 1, name: "Merchandise", parent_id: null, sequence: 10 },
+      { id: 2, name: "Laundry", parent_id: null, sequence: 20 },
+      { id: 3, name: "Drink", parent_id: null, sequence: 30 },
+      { id: 4, name: "Coffee", parent_id: 3, sequence: 10 },
+      { id: 5, name: "Non-Coffee", parent_id: 3, sequence: 20 },
+      { id: 7, name: "Add-On", parent_id: 3, sequence: 30 },
+    ],
+    products: [
+      {
+        product_id: 101,
+        name: "Jasa Dryer 6",
+        uom_id: 1,
+        storable: false,
+        tax_ids: [],
+        taxes: [],
+        pos_categ_ids: [2],
+        barcode: null,
+        prices: [{ min: "0", unit: "6000" }],
+      },
+      {
+        product_id: 102,
+        name: "Kopi Susu Gula Aren",
+        uom_id: 1,
+        storable: false,
+        tax_ids: [],
+        taxes: [],
+        pos_categ_ids: [4],
+        barcode: null,
+        prices: [{ min: "0", unit: "18000" }],
+      },
+      {
+        product_id: 103,
+        name: "Matcha Latte",
+        uom_id: 1,
+        storable: false,
+        tax_ids: [],
+        taxes: [],
+        pos_categ_ids: [5],
+        barcode: null,
+        prices: [{ min: "0", unit: "20000" }],
+      },
+      {
+        product_id: 104,
+        name: "Produk Tanpa Kategori",
+        uom_id: 1,
+        storable: false,
+        tax_ids: [],
+        taxes: [],
+        pos_categ_ids: [],
+        barcode: null,
+        prices: [{ min: "0", unit: "5000" }],
+      },
+    ],
+  };
+
+  const shift = await openTestShift({
+    alreadyOpen: true,
+    rpc: path =>
+      path.endsWith("/pos.session/catalog_v2") || path.endsWith("/pos.session/catalog_v1")
+        ? Response.json(categorizedCatalog)
+        : undefined,
+  });
+  try {
+    const tileNames = () =>
+      [...shift.host.querySelectorAll(".pos-product-name")].map(el => el.textContent?.trim());
+
+    expect(tileNames()).toEqual([
+      "Jasa Dryer 6",
+      "Kopi Susu Gula Aren",
+      "Matcha Latte",
+      "Produk Tanpa Kategori",
+    ]);
+
+    const clickTab = (label: string) => {
+      const btn = [...shift.host.querySelectorAll(".pos-cat-tab")].find(
+        b => b.textContent?.trim() === label,
+      ) as HTMLButtonElement | undefined;
+      expect(btn, `Expected category tab "${label}"`).toBeTruthy();
+      btn!.click();
+    };
+
+    // Root category with no children
+    clickTab("Laundry");
+    expect(tileNames()).toEqual(["Jasa Dryer 6"]);
+    expect(shift.host.querySelector(".pos-category-subtabs")).toBeNull();
+
+    // Hierarchical parent category reveals sub-tabs and includes all descendants
+    clickTab("Drink");
+    expect(tileNames()).toEqual(["Kopi Susu Gula Aren", "Matcha Latte"]);
+    const subTabs = [...shift.host.querySelectorAll(".pos-cat-subtab")].map(b => b.textContent?.trim());
+    expect(subTabs).toEqual(["Semua Drink", "Coffee", "Non-Coffee", "Add-On"]);
+
+    // Sub-category filters further
+    clickTab("Coffee");
+    expect(tileNames()).toEqual(["Kopi Susu Gula Aren"]);
+
+    // Search stays cross-category even while Coffee sub-tab is active
+    const searchInput = shift.host.querySelector<HTMLInputElement>('[data-pos-scan-input="true"]')!;
+    searchInput.value = "Dryer";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(tileNames()).toEqual(["Jasa Dryer 6"]);
+
+    // Clearing search returns to active Coffee filter; Lainnya shows uncategorized products
+    searchInput.value = "";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(tileNames()).toEqual(["Kopi Susu Gula Aren"]);
+    clickTab("Lainnya");
+    expect(tileNames()).toEqual(["Produk Tanpa Kategori"]);
   } finally {
     shift.handle.dispose();
   }

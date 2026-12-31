@@ -1,0 +1,19 @@
+.sultan-wa-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid currentColor;
+}
+.sultan-wa-state--connected { color: #15803d; background: #dcfce7; }
+.sultan-wa-state--qr, .sultan-wa-state--connecting { color: #b45309; background: #fef3c7; }
+.sultan-wa-state--error { color: #b91c1c; background: #fee2e2; }
+.sultan-wa-state--disconnected { color: #475569; background: #f1f5f9; }
+.sultan-wa-poll-note {
+  font-size: 12px;
+  font-weight: 400;
+  opacity: 0.8;
+}

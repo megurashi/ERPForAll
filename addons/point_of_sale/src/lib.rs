@@ -23,6 +23,7 @@ mod events;
 mod finance;
 mod inventory;
 mod models;
+pub use models::{PosCategory, PosConfig, PosOrder, PosPaymentMethod};
 mod operations;
 mod pricing;
 mod provisioning;

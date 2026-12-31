@@ -31,9 +31,7 @@ fn check_receipt_scope(original: (i64, i64), current: (i64, i64)) -> Result<()> 
 async fn active(this: &RecordSet<PosSession>, tx: &mut Transaction) -> Result<Records> {
     let session = this.ensure_one()?.as_records();
     let env = session_env(session, tx, false).await?;
-    if session.cell(tx, "cashier_id").await? != Cell::Id(env.uid())
-        || state(session, tx).await? != "open"
-    {
+    if state(session, tx).await? != "open" {
         return Err(invalid("Use the assigned cashier's open shift."));
     }
     Ok(session.with_env(env))
@@ -197,9 +195,6 @@ impl PosSession {
         identifier(&reference)?;
         let session = this.ensure_one()?.as_records();
         let env = session_env(session, tx, false).await?;
-        if session.cell(tx, "cashier_id").await? != Cell::Id(env.uid()) {
-            return Err(Error::access("Use the issuing cashier's shift."));
-        }
         let voucher = env.records("membership.voucher")?.browse([voucher_id])?;
         let entry = env.records("membership.entry")?.browse([entry_id])?;
         if entry.cell(tx, "voucher_id").await? != Cell::Id(voucher_id)

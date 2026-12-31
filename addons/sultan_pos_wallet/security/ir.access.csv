@@ -1,0 +1,7 @@
+id,name,model_id/id,group_id/id,operation,domain
+wallet_transaction_cashier,wallet.transaction cashier,model_wallet_transaction,point_of_sale.group_cashier,cr,
+wallet_transaction_manager,wallet.transaction manager,model_wallet_transaction,point_of_sale.group_manager,crud,
+wallet_cashback_rule_cashier,sultan.wallet.cashback.rule cashier,model_sultan_wallet_cashback_rule,point_of_sale.group_cashier,r,
+wallet_cashback_rule_manager,sultan.wallet.cashback.rule manager,model_sultan_wallet_cashback_rule,point_of_sale.group_manager,crud,
+wallet_transaction_account_readonly,wallet.transaction account readonly,model_wallet_transaction,account.group_account_readonly,r,
+wallet_cashback_rule_account_readonly,sultan.wallet.cashback.rule account readonly,model_sultan_wallet_cashback_rule,account.group_account_readonly,r,

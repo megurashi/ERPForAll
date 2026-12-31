@@ -35,13 +35,15 @@ import {
 } from "./api.js";
 import { Decimal, formatMoney, parseUserDecimal } from "./decimal.js";
 import {
-  BrowserDeviceBridge,
+  CompositePosDeviceBridge,
   paperPreference,
   buildReceiptPrintJob,
   type BridgeCapabilities,
   type PosDeviceBridge,
+  type PrinterConnectionCheckResult,
   type PrintJobRecord,
 } from "./devices.js";
+import { renderDevicesPanel, syncBridgeWithRegister } from "./devices-panel.js";
 import { describeRejectionReason, ensurePosTranslations } from "./i18n.js";
 import {
   applyCatalogDelta,
@@ -59,7 +61,6 @@ import { compactNavigation } from "./navigation.js";
 import { createPosStandaloneController } from "./pwa.js";
 import {
   buildReceiptDocument,
-  buildTestReceiptDocument,
   printedAt,
   maskMemberCard,
   renderReceiptElement,
@@ -94,6 +95,7 @@ import {
   type RefundLineInput,
   type RefundPayloadInput,
   type RegisterEventItem,
+  type SultanPosSettings,
   type TenderInput,
 } from "./wire.js";
 
@@ -148,6 +150,19 @@ const PROBE_MAX_MS = 60_000;
 interface ActiveTender extends TenderInput {
   readonly methodName: string;
   readonly kind: "cash" | "bank" | "voucher";
+}
+
+interface ShiftAuthModalState {
+  mode: "instant_open" | "open_scheduled" | "resume_pin" | "switch_crew";
+  register: PosRegisterRecord;
+  session?: PosSessionRecord;
+  pin: string;
+  openingCash: string;
+  openingNote: string;
+  selectedEmployeeId: number | null;
+  ambiguousEmployees: readonly { readonly id: number; readonly name: string; readonly role: "basic" | "advanced" }[];
+  error: string | null;
+  submitting: boolean;
 }
 
 interface RestoredState {
@@ -234,7 +249,7 @@ export async function terminal(
     tz: env.editorLocale.tz,
   });
   const storage = overrides.storage ?? (await openPosStorage());
-  const bridge = overrides.bridge ?? new BrowserDeviceBridge();
+  const bridge = overrides.bridge ?? new CompositePosDeviceBridge();
   const scanDeduper = new ScanEventDeduplicator();
   const standalone = createPosStandaloneController({
     appName: "ERPForAll POS",
@@ -257,11 +272,14 @@ export async function terminal(
   function setPaperWidth(width: PaperWidthMm): void {
     if (!activeRegister) return;
     paperWidth = paperPreference(activeRegister.company_id[0], activeRegister.id, width);
+    bridge.setProfile?.({ widthMm: paperWidth });
     render();
   }
   let scanMode: ScanMode = restored.scanMode ?? "item";
   const catalogPage = new CatalogPage();
   let searchQuery = "";
+  let selectedRootCategoryId: number | "all" | "other" = "all";
+  let selectedSubCategoryId: number | null = null;
   let confirmClearCart = false;
   let alertMessage: { kind: "error" | "warn"; text: string } | null = null;
   let liveAnnouncement = "";
@@ -276,7 +294,11 @@ export async function terminal(
   const pendingCountsByRegister = new Map<number, number>();
   let activeRegister: PosRegisterRecord | null = null;
   let activeSession: PosSessionRecord | null = null;
+  let activeEmployeeRole: "basic" | "advanced" | null = null;
+  let activeEmployeeName: string | null = null;
+  let authModal: ShiftAuthModalState | null = null;
   let activeCatalog: StoredCatalog | null = null;
+  let activeSultanSettings: SultanPosSettings | undefined = undefined;
   let barcodeIndex: ReadonlyMap<string, readonly CatalogProduct[]> = new Map();
   let currencySymbol = "Rp";
   let currencyPosition: "before" | "after" = "before";
@@ -299,6 +321,7 @@ export async function terminal(
   // Member & customer search state
   let memberSearchResults: MemberCardRecord[] = [];
   let partnerSearchResults: PartnerSummary[] = [];
+  const walletBalanceByPartner = new Map<number, string>();
   let activeMemberCard: MemberCardRecord | null = null;
   let pendingOwnerSwap: { card: MemberCardRecord } | null = null;
   let programRewards: MembershipRewardRecord[] = [];
@@ -309,6 +332,7 @@ export async function terminal(
   let tenderAmountInput = "";
   let voucherCodeInput = "";
   let voucherAmountInput = "";
+  let walletPinInput = "";
   let submittingPayment = false;
   let leavingRegister = false;
 
@@ -353,6 +377,7 @@ export async function terminal(
   let queueItems: QueuedTransaction[] = [];
   let queueDiag: QueueDiagnostics = { lastAckLatencyMs: null, lastRequestId: null, pendingCount: 0, oldestPendingAgeMs: null };
   let bridgeCaps: BridgeCapabilities | null = null;
+  let lastConnectionCheck: PrinterConnectionCheckResult | null = null;
   const printJobs: PrintJobRecord[] = [];
   let testScanMode = false;
   let lastTestScan = "";
@@ -934,6 +959,174 @@ export async function terminal(
     }
   }
 
+  function activeCashierDisplay(): string {
+    if (!activeSession) return "";
+    return (
+      activeEmployeeName ||
+      activeSession.active_employee_name ||
+      activeSession.employee_id?.[1] ||
+      activeSession.cashier_id[1]
+    );
+  }
+
+  function openAuthModal(
+    mode: ShiftAuthModalState["mode"],
+    reg: PosRegisterRecord,
+    session?: PosSessionRecord,
+  ): void {
+    authModal = {
+      mode,
+      register: reg,
+      ...(session ? { session } : {}),
+      pin: "",
+      openingCash: mode === "open_scheduled" ? (session?.opening_cash ?? "0") : "0",
+      openingNote: "",
+      selectedEmployeeId: null,
+      ambiguousEmployees: [],
+      error: null,
+      submitting: false,
+    };
+    render();
+    if (reg.module_pos_hr || mode === "resume_pin" || mode === "switch_crew") {
+      root.querySelector<HTMLInputElement>("[data-pos-auth-pin]")?.focus();
+    } else {
+      root.querySelector<HTMLInputElement>("[data-pos-auth-cash]")?.focus();
+    }
+  }
+
+  async function submitAuthModal(): Promise<void> {
+    if (!authModal || authModal.submitting) return;
+    const modal = authModal;
+    const reg = modal.register;
+    const companyId = reg.company_id[0];
+    const isOpening = modal.mode === "instant_open" || modal.mode === "open_scheduled";
+    const needsPin = Boolean(reg.module_pos_hr) || modal.mode === "resume_pin" || modal.mode === "switch_crew";
+
+    modal.submitting = true;
+    modal.error = null;
+    render();
+
+    try {
+      let employeeId: number | null = modal.selectedEmployeeId;
+      let resolvedRole: "basic" | "advanced" | null = null;
+      let resolvedName: string | null = null;
+      const pin = modal.pin.trim();
+
+      if (needsPin) {
+        if (!pin) {
+          modal.error = t("Invalid employee PIN.");
+          modal.submitting = false;
+          render();
+          return;
+        }
+        if (modal.ambiguousEmployees.length > 0) {
+          if (employeeId === null) {
+            modal.error = t("Multiple employees share this PIN. Select your name and confirm.");
+            modal.submitting = false;
+            render();
+            return;
+          }
+          const picked = modal.ambiguousEmployees.find(emp => emp.id === employeeId);
+          if (!picked) {
+            modal.error = t("Multiple employees share this PIN. Select your name and confirm.");
+            modal.submitting = false;
+            render();
+            return;
+          }
+          resolvedRole = picked.role;
+          resolvedName = picked.name;
+        } else {
+          const resolution = await api.resolveEmployeePin(reg.id, companyId, pin);
+          if (resolution.status === "none") {
+            modal.error = t("Invalid employee PIN.");
+            modal.submitting = false;
+            render();
+            return;
+          }
+          if (resolution.status === "ambiguous") {
+            modal.ambiguousEmployees = resolution.employees;
+            modal.selectedEmployeeId = null;
+            modal.error = t("Multiple employees share this PIN. Select your name and confirm.");
+            modal.submitting = false;
+            render();
+            return;
+          }
+          employeeId = resolution.employee.id;
+          resolvedRole = resolution.employee.role;
+          resolvedName = resolution.employee.name;
+        }
+      }
+
+      if (isOpening) {
+        let cashValue = "0";
+        if (reg.cash_control !== false) {
+          const parsed = parseUserDecimal(modal.openingCash.trim() || "0", locale);
+          if (!parsed || parsed.isNegative()) {
+            modal.error = "Enter a nonnegative opening cash amount.";
+            modal.submitting = false;
+            render();
+            return;
+          }
+          cashValue = parsed.normalize().toString();
+        }
+        const opened =
+          modal.mode === "instant_open"
+            ? await api.instantOpen(reg.id, companyId, {
+                openingCash: cashValue,
+                openingNote: modal.openingNote.trim(),
+                employeeId,
+                employeePin: needsPin ? pin : null,
+              })
+            : await api.openWithControl(modal.session!.id, companyId, {
+                openingCash: cashValue,
+                openingNote: modal.openingNote.trim(),
+                employeeId,
+                employeePin: needsPin ? pin : null,
+              });
+        activeEmployeeRole = opened.employee_role ?? resolvedRole ?? "advanced";
+        activeEmployeeName =
+          opened.active_employee_name ||
+          opened.employee_id?.[1] ||
+          resolvedName ||
+          opened.cashier_id[1];
+        authModal = null;
+        await enterSession(reg, opened);
+        return;
+      }
+
+      const targetSession = modal.session!;
+      const switched = await api.switchCashier(targetSession.id, companyId, {
+        employeeId,
+        employeePin: pin,
+      });
+      activeEmployeeRole = switched.role;
+      activeEmployeeName = switched.employee_name;
+      const updatedSession: PosSessionRecord = {
+        ...targetSession,
+        employee_id: [switched.employee_id, switched.employee_name],
+        active_employee_name: switched.employee_name,
+        employee_role: switched.role,
+      };
+      if (activeSession && activeSession.id === updatedSession.id) {
+        activeSession = updatedSession;
+      }
+      if (tab === "returns" && activeEmployeeRole === "basic") {
+        tab = "sell";
+      }
+      authModal = null;
+      if (modal.mode === "resume_pin") {
+        await enterSession(reg, updatedSession);
+      } else {
+        announce(t("Cashier switched to {name}.", { name: switched.employee_name }));
+        render();
+      }
+    } catch (err) {
+      modal.error = err instanceof Error ? err.message : errorMessage(err);
+      modal.submitting = false;
+      render();
+    }
+  }
+
   async function loadRegistersScreen(): Promise<void> {
     clearAlert();
     registersLoaded = false;
@@ -942,8 +1135,9 @@ export async function terminal(
       sessionsByRegister.clear();
       pendingCountsByRegister.clear();
       for (const reg of registers) {
-        const list = await api.listTerminalSessions(reg.id, reg.company_id[0], canManager ? undefined : uid);
-        const operable = canManager ? list : list.filter(shift => shift.cashier_id[0] === uid);
+        const filterByCashier = !canManager && !reg.module_pos_hr;
+        const list = await api.listTerminalSessions(reg.id, reg.company_id[0], filterByCashier ? uid : undefined);
+        const operable = filterByCashier ? list.filter(shift => shift.cashier_id[0] === uid) : list;
         sessionsByRegister.set(reg.id, operable);
         let pending = 0;
         for (const s of operable) {
@@ -977,10 +1171,24 @@ export async function terminal(
     });
     activeRegister = reg;
     catalogPage.reset();
+    selectedRootCategoryId = "all";
+    selectedSubCategoryId = null;
     paperWidth = restored.configId === reg.id && restored.paperWidth
       ? restored.paperWidth : paperPreference(reg.company_id[0], reg.id);
     activeSession = session;
+    if (session.employee_role) {
+      activeEmployeeRole = session.employee_role;
+    } else if (!reg.module_pos_hr) {
+      activeEmployeeRole = "advanced";
+    }
+    if (!activeEmployeeName) {
+      activeEmployeeName =
+        session.active_employee_name ||
+        session.employee_id?.[1] ||
+        session.cashier_id[1];
+    }
     tenders = [];
+    walletBalanceByPartner.clear();
     activeQuote = null;
     activeMemberCard = null;
     pendingOwnerSwap = null;
@@ -1018,6 +1226,7 @@ export async function terminal(
 
     // Restore cached catalog first, then fetch fresh/delta catalog from server
     const cached = await storage.getLatestCatalog(pk);
+    activeSultanSettings = (await storage.getMeta<SultanPosSettings>(pk, "sultan_settings")) ?? undefined;
     if (cached) {
       activeCatalog = cached;
       barcodeIndex = buildBarcodeIndex(cached.products);
@@ -1027,6 +1236,10 @@ export async function terminal(
         const delta = await api.loadBundleCatalog(session.id, reg.company_id[0], cached?.catalog_id ?? null);
         const merged = applyCatalogDelta(cached, delta);
         activeCatalog = merged;
+        if (delta.sultan_settings) {
+          activeSultanSettings = delta.sultan_settings;
+          await storage.putMeta(pk, "sultan_settings", delta.sultan_settings);
+        }
         barcodeIndex = buildBarcodeIndex(merged.products);
         await storage.putCatalog(pk, merged);
       } catch (err) {
@@ -1077,7 +1290,12 @@ export async function terminal(
     if (online) void queueCoordinator.drainOnce();
 
     eventCursor = (await storage.getMeta<number>(pk, "event_cursor")) ?? 0;
-    bridgeCaps = await bridge.capabilities();
+    lastConnectionCheck = null;
+    const synced = await syncBridgeWithRegister(bridge, reg);
+    bridgeCaps = synced.caps;
+    if (!(restored.configId === reg.id && restored.paperWidth)) {
+      paperWidth = synced.widthMm;
+    }
 
     tab = "sell";
     if (activeDraft.lines.length > 0) scheduleQuote(true);
@@ -1135,11 +1353,18 @@ export async function terminal(
       }
 
       const finalInput = buildCurrentCartInput(!online)!;
+      const usesWalletTender = tenders.some(
+        item => activeCatalog?.payment_methods.find(m => m.id === item.method_id)?.is_wallet_journal === true,
+      );
+      const bypassWalletPin = activeSultanSettings?.its_bypass_wallet_pin === true;
       const withExpected: CartPayloadInput = {
         ...finalInput,
         expected_total: latestQuote.total,
         ...(latestQuote.cash_rule ? { expected_cash_rounding: adjustment.toString() } : {}),
         ...(!online && activeCatalog ? { catalog_id: activeCatalog.catalog_id } : {}),
+        ...(usesWalletTender && !bypassWalletPin && walletPinInput.trim()
+          ? { wallet_pin: walletPinInput.trim() }
+          : {}),
       };
       const payloadJson = encodeCartPayload(withExpected);
       const cartKey = activeDraft.cartKey;
@@ -1179,10 +1404,14 @@ export async function terminal(
 
       activeDraft = newEmptyDraft(partKey);
       tenders = [];
+      walletPinInput = "";
       activeQuote = null;
       activeMemberCard = null;
       pendingOwnerSwap = null;
       activeReceiptQueueId = settled.id;
+      if (submittedDraft.partnerId !== null && settled.response?.remaining_wallet_balance !== undefined) {
+        walletBalanceByPartner.set(submittedDraft.partnerId, settled.response.remaining_wallet_balance);
+      }
       if (settled.status !== "acknowledged" && settled.status !== "review" && !settled.offline) {
         activeReceiptDoc = null;
         activeReceiptOrderId = null;
@@ -1196,27 +1425,35 @@ export async function terminal(
         activeReceiptOrderId = settled.orderId;
         try {
           const official = await api.readReceipt(settled.orderId, activeRegister.company_id[0]);
+          const parsedCreated = official.created_at ? new Date(official.created_at.replace(" ", "T")) : null;
+          const ts = parsedCreated && !Number.isNaN(parsedCreated.getTime())
+            ? printedAt(env.editorLocale.tz, parsedCreated)
+            : printedAt(env.editorLocale.tz);
           activeReceiptDoc = buildReceiptDocument({
             decorate,
             storeName: activeRegister.name,
             registerCode: activeRegister.code,
-            cashierName: activeSession.cashier_id[1],
+            cashierName: official.employee_name || activeCashierDisplay(),
             referenceKey: settled.cartKey,
             receipt: official,
             paymentMethods: activeCatalog?.payment_methods ?? [],
+            timestamp: ts,
             currencySymbol,
             currencyPosition,
             locale,
+            customerName: official.partner_name ?? submittedDraft.partnerName,
             memberCard: memberCardDisplay,
+            sultanSettings: activeSultanSettings,
+            remainingWalletBalance: settled.response?.remaining_wallet_balance,
             ...(settled.response?.issued_voucher ? { issuedVoucherCode: settled.response.issued_voucher.code } : {}),
           });
         } catch {
-          activeReceiptDoc = buildLocalReceiptFallback(settled, latestQuote, savedTenders, change.toString(), memberCardDisplay);
+          activeReceiptDoc = buildLocalReceiptFallback(settled, latestQuote, savedTenders, change.toString(), memberCardDisplay, submittedDraft.partnerName);
         }
         announce(`${t("Accepted")}: ${settled.receiptNumber ?? settled.cartKey}`);
       } else {
         activeReceiptOrderId = settled.orderId;
-        activeReceiptDoc = buildLocalReceiptFallback(settled, latestQuote, savedTenders, change.toString(), memberCardDisplay);
+        activeReceiptDoc = buildLocalReceiptFallback(settled, latestQuote, savedTenders, change.toString(), memberCardDisplay, submittedDraft.partnerName);
         announce(statusLabel(settled.status));
       }
       tab = "receipt";
@@ -1234,16 +1471,18 @@ export async function terminal(
     usedTenders: readonly ActiveTender[],
     change: string,
     maskedCard: string | null,
+    customerName?: string | null,
   ): ReceiptDocument {
     return {
       storeName: activeRegister?.name ?? "POS",
       registerCode: activeRegister?.code ?? "",
       receiptNumber: item.receiptNumber ?? `LOCAL/${item.cartKey}`,
       referenceKey: item.cartKey,
-      cashierName: activeSession?.cashier_id[1] ?? "",
-      timestamp: quote.business_date,
+      cashierName: activeCashierDisplay(),
+      timestamp: printedAt(env.editorLocale.tz),
       state: item.status === "review" ? "review" : item.status === "acknowledged" ? "paid" : "offline_pending",
       duplicate: false,
+      ...(customerName?.trim() ? { customerName: customerName.trim() } : {}),
       ...(maskedCard ? { maskedMemberCard: maskedCard } : {}),
       rounding: quote.rounding,
       currencySymbol,
@@ -1260,6 +1499,10 @@ export async function terminal(
       ...(quote.cash_rounding !== undefined ? { cashRounding: quote.cash_rounding } : {}),
       change,
       payments: usedTenders.map(tnd => ({ label: tnd.methodName, amount: tnd.amount })),
+      ...(activeSultanSettings ? { sultanSettings: activeSultanSettings } : {}),
+      ...(item.response?.remaining_wallet_balance !== undefined
+        ? { remainingWalletBalance: item.response.remaining_wallet_balance }
+        : {}),
     };
   }
 
@@ -1401,14 +1644,17 @@ export async function terminal(
         decorate,
         storeName: register.name,
         registerCode: register.code,
-        cashierName: session.cashier_id[1],
+        cashierName: official.employee_name || activeCashierDisplay(),
         referenceKey: res.receipt,
         receipt: official,
         paymentMethods: activeCatalog?.payment_methods ?? [],
+        timestamp: printedAt(env.editorLocale.tz),
         currencySymbol,
         currencyPosition,
         locale,
+        customerName: official.partner_name,
         originalReceipt: refund.receipt,
+        sultanSettings: activeSultanSettings,
         ...(res.issued_voucher ? { issuedVoucherCode: res.issued_voucher.code } : {}),
       });
       returnReason = "";
@@ -1685,6 +1931,10 @@ export async function terminal(
       queueCoordinator = null;
       activeSession = null;
       activeRegister = null;
+      activeEmployeeRole = null;
+      activeEmployeeName = null;
+      authModal = null;
+      lastConnectionCheck = null;
       activeCatalog = null;
     bundlePicker = null;
     trackingPicker = null;
@@ -1718,9 +1968,18 @@ export async function terminal(
     const titleBox = el("div", undefined, "pos-topbar-brand");
     titleBox.append(el("h1", activeRegister ? `${activeRegister.name} (${activeRegister.code})` : t("POS Terminal"), "pos-title"));
     if (activeSession) {
-      titleBox.append(el("div", `${activeSession.name} · ${activeSession.cashier_id[1]}`, "pos-subtitle"));
+      titleBox.append(el("div", `${activeSession.name} · ${activeCashierDisplay()}`, "pos-subtitle"));
     }
     left.append(titleBox);
+    if (activeRegister?.module_pos_hr && activeSession?.state === "open") {
+      const switchCrewBtn = button(
+        t("Switch Crew"),
+        () => openAuthModal("switch_crew", activeRegister!, activeSession!),
+        "pos-btn pos-btn-ghost",
+      );
+      switchCrewBtn.prepend(icon("users"));
+      left.append(switchCrewBtn);
+    }
 
     const right = el("div", undefined, "pos-topbar-group");
 
@@ -1733,7 +1992,8 @@ export async function terminal(
         return b;
       };
       navRail.append(navBtn("sell", t("Sell"), "shopping-cart", () => { tab = "sell"; render(); }));
-      if (canReturns) {
+      const allowReturns = canReturns && !(activeRegister?.module_pos_hr && activeEmployeeRole === "basic");
+      if (allowReturns) {
         navRail.append(navBtn("returns", t("Returns"), "undo-2", () => { void openReturnsTab(); }));
       }
       navRail.append(navBtn("cash", t("Cash & Close"), "wallet", () => { void openCashTab(); }));
@@ -1741,6 +2001,10 @@ export async function terminal(
       navRail.append(navBtn("queue", pendingLabel, "refresh-cw", () => { void openQueueTab(); }));
       navRail.append(navBtn("devices", t("Devices"), "printer", () => { void openDevicesTab(); }));
       right.append(navRail);
+    }
+
+    if (activeSultanSettings?.its_env_mode === "development") {
+      right.append(el("span", "MODE DEV / UJI COBA", "pos-badge pos-badge-warn"));
     }
 
     const connBadge = el("span", undefined, `pos-badge ${online ? "pos-badge-ok" : "pos-badge-warn"}`);
@@ -1808,7 +2072,12 @@ export async function terminal(
     for (const reg of registers) {
       const sessions = sessionsByRegister.get(reg.id) ?? [];
       const openShift = sessions.find(s => s.state === "open");
-      const occupied = !canManager && reg.shift_status === "Open" && reg.shift_cashier_id && reg.shift_cashier_id[0] !== uid;
+      const occupied =
+        !canManager &&
+        !reg.module_pos_hr &&
+        reg.shift_status === "Open" &&
+        reg.shift_cashier_id &&
+        reg.shift_cashier_id[0] !== uid;
       const scheduled = occupied || openShift ? [] : sessions.filter(s => s.state === "scheduled")
         .sort((a, b) => a.starts_at.localeCompare(b.starts_at) || a.id - b.id);
       const hasSchedule = scheduled.length > 0;
@@ -1840,7 +2109,7 @@ export async function terminal(
         if (shift) {
           add(t("Shift"), shift.name);
           add(t("Schedule"), shiftTime(shift));
-          add(t("Cashier"), shift.cashier_id[1]);
+          add(t("Cashier"), shift.active_employee_name || shift.employee_id?.[1] || shift.cashier_id[1]);
           add(t("Opening cash"), `${shift.currency_id[1]} ${shift.opening_cash}`);
           if (shift.state === "scheduled") add(t("Expected in drawer"), `${shift.currency_id[1]} ${shift.expected_opening}`);
         }
@@ -1849,7 +2118,13 @@ export async function terminal(
       };
       if (openShift) {
         details(openShift);
-        const resume = button(t("Resume Shift"), () => env.run(() => enterSession(reg, openShift)), "pos-btn pos-btn-primary");
+        const resume = button(t("Resume Shift"), () => {
+          if (reg.module_pos_hr) {
+            openAuthModal("resume_pin", reg, openShift);
+          } else {
+            void env.run(() => enterSession(reg, openShift));
+          }
+        }, "pos-btn pos-btn-primary");
         resume.prepend(icon("monitor"));
         actions.append(resume);
       } else if (hasSchedule) {
@@ -1873,27 +2148,33 @@ export async function terminal(
           reason.field.hidden = parseUserDecimal(counted.box.value, locale)?.eq(Decimal.parse(selected?.expected_opening ?? "0")) ?? true;
         };
         drawer.append(counted.field, reason.field);
-        const openBtn = button(t("Open Shift"), () => env.run(async () => {
+        const openBtn = button(t("Open Shift"), () => {
           if (!selected || !online || openingShift) return;
-          const id = selected.id;
-          const cash = parseUserDecimal(counted.box.value, locale);
-          if (!cash || cash.isNegative()) throw new Error(t("Enter the cash that you counted in the drawer."));
-          openingShift = true;
-          openBtn.disabled = true;
-          try {
-            const opened = await api.openSession(id, reg.company_id[0], cash.normalize().toString(),
-              reason.field.hidden ? "" : reason.box.value.trim());
-            openingInputs.delete(id);
-            await enterSession(reg, opened);
-          } catch (err) {
-            // Another shift may have closed with a new count since this card was drawn.
-            await loadRegistersScreen();
-            throw err;
-          } finally {
-            openingShift = false;
-            if (!disposed && tab === "registers") render();
+          if (reg.module_pos_hr) {
+            openAuthModal("open_scheduled", reg, selected);
+            return;
           }
-        }), "pos-btn pos-btn-primary");
+          void env.run(async () => {
+            const id = selected!.id;
+            const cash = parseUserDecimal(counted.box.value, locale);
+            if (!cash || cash.isNegative()) throw new Error(t("Enter the cash that you counted in the drawer."));
+            openingShift = true;
+            openBtn.disabled = true;
+            try {
+              const opened = await api.openSession(id, reg.company_id[0], cash.normalize().toString(),
+                reason.field.hidden ? "" : reason.box.value.trim());
+              openingInputs.delete(id);
+              await enterSession(reg, opened);
+            } catch (err) {
+              // Another shift may have closed with a new count since this card was drawn.
+              await loadRegistersScreen();
+              throw err;
+            } finally {
+              openingShift = false;
+              if (!disposed && tab === "registers") render();
+            }
+          });
+        }, "pos-btn pos-btn-primary");
         openBtn.prepend(icon("store"));
         const update = () => {
           details(selected);
@@ -1928,7 +2209,17 @@ export async function terminal(
         actions.append(openBtn);
       } else {
         details();
-        card.append(el("p", occupied ? t("Another cashier is operating this register.") : t("No shifts assigned to your account for this register."), "pos-subtitle"));
+        if (occupied) {
+          card.append(el("p", t("Another cashier is operating this register."), "pos-subtitle"));
+        } else {
+          const openRegBtn = button(t("Open Register"), () => {
+            if (!online || openingShift) return;
+            openAuthModal("instant_open", reg);
+          }, "pos-btn pos-btn-primary");
+          openRegBtn.prepend(icon("store"));
+          openRegBtn.disabled = !online || openingShift;
+          actions.append(openRegBtn);
+        }
       }
       card.append(dl, drawer);
       if (env.openAction) {
@@ -1985,7 +2276,8 @@ export async function terminal(
     scanInput.addEventListener("input", () => {
       searchQuery = scanInput.value;
       catScroll.scrollTop = 0;
-      renderCatalogGrid();
+      renderCategoryBar();
+    renderCatalogGrid();
     });
     scanInput.addEventListener("keydown", e => {
       if (e.key === "Enter" && scanInput.value.trim()) {
@@ -2019,6 +2311,10 @@ export async function terminal(
       const pk = currentPartitionKey()!;
       const delta = await api.loadBundleCatalog(activeSession.id, activeRegister.company_id[0], activeCatalog?.catalog_id ?? null);
       activeCatalog = applyCatalogDelta(activeCatalog, delta);
+      if (delta.sultan_settings) {
+        activeSultanSettings = delta.sultan_settings;
+        await storage.putMeta(pk, "sultan_settings", delta.sultan_settings);
+      }
       barcodeIndex = buildBarcodeIndex(activeCatalog.products);
       await storage.putCatalog(pk, activeCatalog);
       announce(`Catalog #${activeCatalog.catalog_id} synced.`);
@@ -2028,16 +2324,166 @@ export async function terminal(
     syncCatBtn.append(icon("refresh-cw"));
     catHead.append(scanInput, modeSeg, syncCatBtn);
 
+    const catBar = el("div", undefined, "pos-category-bar");
     const catScroll = el("div", undefined, "pos-pane-scroll");
     const grid = el("div", undefined, "pos-catalog-grid");
+
+    const buildCategoryState = () => {
+      const rawCats = activeCatalog?.categories ?? [];
+      const sortedCats = [...rawCats].sort(
+        (a, b) => a.sequence - b.sequence || a.name.localeCompare(b.name) || a.id - b.id,
+      );
+      const byId = new Map(sortedCats.map(c => [c.id, c] as const));
+      const childrenByParent = new Map<number, typeof sortedCats>();
+      const roots: typeof sortedCats = [];
+      for (const c of sortedCats) {
+        if (c.parent_id !== null && byId.has(c.parent_id)) {
+          const list = childrenByParent.get(c.parent_id) ?? [];
+          list.push(c);
+          childrenByParent.set(c.parent_id, list);
+        } else {
+          roots.push(c);
+        }
+      }
+      const collectDescendants = (rootId: number): Set<number> => {
+        const result = new Set<number>([rootId]);
+        const stack = [rootId];
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          for (const child of childrenByParent.get(cur) ?? []) {
+            if (!result.has(child.id)) {
+              result.add(child.id);
+              stack.push(child.id);
+            }
+          }
+        }
+        return result;
+      };
+      const allProducts = activeCatalog?.products ?? [];
+      const hasUncategorized = allProducts.some(
+        p => !p.pos_categ_ids || p.pos_categ_ids.every(cid => !byId.has(cid)),
+      );
+      return { sortedCats, byId, childrenByParent, roots, collectDescendants, hasUncategorized };
+    };
+
+    const renderCategoryBar = () => {
+      catBar.replaceChildren();
+      const { sortedCats, byId, childrenByParent, roots, hasUncategorized } = buildCategoryState();
+      if (sortedCats.length === 0) {
+        catBar.hidden = true;
+        return;
+      }
+      if (typeof selectedRootCategoryId === "number" && !byId.has(selectedRootCategoryId)) {
+        selectedRootCategoryId = "all";
+        selectedSubCategoryId = null;
+      }
+      if (selectedRootCategoryId === "other" && !hasUncategorized) {
+        selectedRootCategoryId = "all";
+        selectedSubCategoryId = null;
+      }
+      catBar.hidden = false;
+
+      const rootRow = el("div", undefined, "pos-category-tabs");
+      rootRow.setAttribute("role", "tablist");
+      rootRow.setAttribute("aria-label", t("POS Categories"));
+
+      const makeTab = (label: string, active: boolean, onClick: () => void, isSub = false) => {
+        const cls = isSub
+          ? (active ? "pos-cat-tab pos-cat-subtab pos-cat-tab-active" : "pos-cat-tab pos-cat-subtab")
+          : (active ? "pos-cat-tab pos-cat-tab-active" : "pos-cat-tab");
+        const b = button(label, onClick, cls);
+        b.setAttribute("role", "tab");
+        b.setAttribute("aria-selected", String(active));
+        return b;
+      };
+
+      rootRow.append(
+        makeTab(t("Semua"), selectedRootCategoryId === "all", () => {
+          selectedRootCategoryId = "all";
+          selectedSubCategoryId = null;
+          catScroll.scrollTop = 0;
+          renderCategoryBar();
+          renderCatalogGrid();
+        }),
+      );
+
+      for (const root of roots) {
+        rootRow.append(
+          makeTab(root.name, selectedRootCategoryId === root.id, () => {
+            selectedRootCategoryId = root.id;
+            selectedSubCategoryId = null;
+            catScroll.scrollTop = 0;
+            renderCategoryBar();
+            renderCatalogGrid();
+          }),
+        );
+      }
+
+      if (hasUncategorized) {
+        rootRow.append(
+          makeTab(t("Lainnya"), selectedRootCategoryId === "other", () => {
+            selectedRootCategoryId = "other";
+            selectedSubCategoryId = null;
+            catScroll.scrollTop = 0;
+            renderCategoryBar();
+            renderCatalogGrid();
+          }),
+        );
+      }
+      catBar.append(rootRow);
+
+      if (typeof selectedRootCategoryId === "number") {
+        const children = childrenByParent.get(selectedRootCategoryId) ?? [];
+        const rootCat = byId.get(selectedRootCategoryId);
+        if (children.length > 0 && rootCat) {
+          if (selectedSubCategoryId !== null && !children.some(c => c.id === selectedSubCategoryId)) {
+            selectedSubCategoryId = null;
+          }
+          const subRow = el("div", undefined, "pos-category-subtabs");
+          subRow.setAttribute("role", "tablist");
+          subRow.setAttribute("aria-label", `${rootCat.name} ${t("Subcategories")}`);
+          subRow.append(
+            makeTab(`${t("Semua")} ${rootCat.name}`, selectedSubCategoryId === null, () => {
+              selectedSubCategoryId = null;
+              catScroll.scrollTop = 0;
+              renderCategoryBar();
+              renderCatalogGrid();
+            }, true),
+          );
+          for (const child of children) {
+            subRow.append(
+              makeTab(child.name, selectedSubCategoryId === child.id, () => {
+                selectedSubCategoryId = child.id;
+                catScroll.scrollTop = 0;
+                renderCategoryBar();
+                renderCatalogGrid();
+              }, true),
+            );
+          }
+          catBar.append(subRow);
+        }
+      }
+    };
 
     const renderCatalogGrid = () => {
       grid.replaceChildren();
       const q = searchQuery.trim().toLowerCase();
       const all = activeCatalog?.products ?? [];
-      const filtered = q
-        ? all.filter(p => p.name.toLowerCase().includes(q) || (p.barcode ?? "").toLowerCase().includes(q))
-        : all;
+      let filtered: readonly CatalogProduct[];
+      if (q) {
+        filtered = all.filter(p => p.name.toLowerCase().includes(q) || (p.barcode ?? "").toLowerCase().includes(q));
+      } else {
+        const { sortedCats, byId, collectDescendants } = buildCategoryState();
+        if (sortedCats.length === 0 || selectedRootCategoryId === "all") {
+          filtered = all;
+        } else if (selectedRootCategoryId === "other") {
+          filtered = all.filter(p => !p.pos_categ_ids || p.pos_categ_ids.every(cid => !byId.has(cid)));
+        } else {
+          const targetId = selectedSubCategoryId ?? selectedRootCategoryId;
+          const allowedIds = collectDescendants(targetId);
+          filtered = all.filter(p => (p.pos_categ_ids ?? []).some(cid => allowedIds.has(cid)));
+        }
+      }
       if (filtered.length === 0) {
         grid.append(el("p", t("No matching products."), "pos-subtitle"));
         return;
@@ -2047,7 +2493,8 @@ export async function terminal(
         const prev = qtyByProduct.get(l.productId) ?? Decimal.ZERO;
         qtyByProduct.set(l.productId, prev.add(Decimal.parse(l.qty)));
       }
-      for (const product of catalogPage.show(grid, filtered, q, renderCatalogGrid)) {
+      const filterKey = q ? `q:${q}` : `cat:${String(selectedRootCategoryId)}:${String(selectedSubCategoryId ?? "")}`;
+      for (const product of catalogPage.show(grid, filtered, filterKey, renderCatalogGrid)) {
         const defaultChoices = defaultSelection(product);
         let priceLabel: string;
         let unavailable: string | undefined;
@@ -2079,6 +2526,7 @@ export async function terminal(
         grid.append(tile);
       }
     };
+    renderCategoryBar();
     renderCatalogGrid();
 
     if (ambiguousMatches) {
@@ -2184,7 +2632,7 @@ export async function terminal(
     } else {
       catScroll.append(grid);
     }
-    catalogPane.append(catHead, catScroll);
+    catalogPane.append(catHead, catBar, catScroll);
 
     // RIGHT PANE: Cart + Member/Customer + Promo + Totals + Pay
     const cartPane = el("section", undefined, "pos-pane pos-pane-cart pos-order-pane");
@@ -2363,6 +2811,10 @@ export async function terminal(
     if (activeDraft?.partnerName || activeDraft?.memberMaskedCard) {
       const infoRow = el("div", undefined, "pos-row");
       if (activeDraft.partnerName) infoRow.append(el("span", activeDraft.partnerName, "pos-badge pos-badge-accent"));
+      const walletBal = activeDraft.partnerId !== null ? walletBalanceByPartner.get(activeDraft.partnerId) : undefined;
+      if (walletBal !== undefined) {
+        infoRow.append(el("span", `Saldo: ${money(walletBal)}`, "pos-badge pos-badge-ok"));
+      }
       if (activeDraft.memberMaskedCard) {
         infoRow.append(el("span", `${t("Member Card")}: ${activeDraft.memberMaskedCard}`, "pos-badge pos-badge-ok"));
       }
@@ -2412,6 +2864,11 @@ export async function terminal(
     const findPartnerBtn = button(t("Customer"), () => env.run(async () => {
       if (!activeRegister) return;
       partnerSearchResults = await api.searchPartners(memberInput.value, activeRegister.company_id[0]);
+      for (const p of partnerSearchResults) {
+        if (p.wallet_balance !== undefined) {
+          walletBalanceByPartner.set(p.id, p.wallet_balance);
+        }
+      }
       render();
     }), "pos-btn pos-btn-sm");
     findPartnerBtn.disabled = !online;
@@ -2431,8 +2888,13 @@ export async function terminal(
     if (partnerSearchResults.length > 0) {
       const resRow = el("div", undefined, "pos-row");
       for (const p of partnerSearchResults) {
-        resRow.append(button(p.phone ? `${p.name} (${p.phone})` : p.name, () => {
+        const baseLabel = p.phone ? `${p.name} (${p.phone})` : p.name;
+        const label = p.wallet_balance !== undefined ? `${baseLabel} · Saldo: ${money(p.wallet_balance)}` : baseLabel;
+        resRow.append(button(label, () => {
           partnerSearchResults = [];
+          if (p.wallet_balance !== undefined) {
+            walletBalanceByPartner.set(p.id, p.wallet_balance);
+          }
           mutateDraft(d => ({ ...d, partnerId: p.id, partnerName: p.name }));
         }, "pos-btn pos-btn-sm"));
       }
@@ -2577,6 +3039,16 @@ export async function terminal(
     head.append(headLeft);
     leftCard.append(head);
 
+    if (activeDraft?.partnerId !== null && activeDraft?.partnerName) {
+      const custRow = el("div", undefined, "pos-row");
+      custRow.append(el("span", activeDraft.partnerName, "pos-badge pos-badge-accent"));
+      const walletBal = walletBalanceByPartner.get(activeDraft.partnerId);
+      if (walletBal !== undefined) {
+        custRow.append(el("span", `Saldo: ${money(walletBal)}`, "pos-badge pos-badge-ok"));
+      }
+      leftCard.append(custRow);
+    }
+
     if (!online) {
       const offNote = el("div", undefined, "pos-alert pos-alert-warn");
       offNote.append(el("span", offlineBlockers.length > 0 ? offlineBlockers.join(" ") : t("Offline mode: cash only")));
@@ -2684,11 +3156,22 @@ export async function terminal(
       amtIn.setAttribute("aria-label", t("Amount"));
       amtIn.addEventListener("input", () => { tenderAmountInput = amtIn.value; });
 
+      const bypassWalletPin = activeSultanSettings?.its_bypass_wallet_pin === true;
       const applyEnteredTender = () => {
         const parsed = parseUserDecimal(amtIn.value, locale);
         if (!parsed || !parsed.isPositive()) {
           setError(new Error("Enter a positive payment amount."));
           return;
+        }
+        if (activeMethod.is_wallet_journal) {
+          if (!activeDraft || activeDraft.partnerId === null) {
+            setError(new Error("Pilih customer terlebih dahulu untuk bayar dengan Saldo Wallet."));
+            return;
+          }
+          if (!bypassWalletPin && !walletPinInput.trim()) {
+            setError(new Error("Masukkan PIN customer untuk bayar dengan Saldo Wallet."));
+            return;
+          }
         }
         tenders = [
           ...tenders,
@@ -2702,6 +3185,31 @@ export async function terminal(
         tenderAmountInput = "";
         void refreshQuoteNow();
       };
+      if (activeMethod.is_wallet_journal) {
+        if (bypassWalletPin) {
+          const warnBanner = el(
+            "div",
+            "Mode Uji Coba: Bypass PIN Saldo Aktif — pembayaran saldo tidak memerlukan PIN customer.",
+            "pos-badge pos-badge-warn",
+          );
+          warnBanner.setAttribute("role", "status");
+          leftCard.append(warnBanner);
+        } else {
+          const pinField = el("div", undefined, "pos-field");
+          pinField.append(el("label", "PIN Customer (Saldo Wallet)"));
+          const pinIn = document.createElement("input");
+          pinIn.type = "password";
+          pinIn.inputMode = "numeric";
+          pinIn.autocomplete = "off";
+          pinIn.className = "pos-input";
+          pinIn.placeholder = "Masukkan PIN";
+          pinIn.value = walletPinInput;
+          pinIn.disabled = submittingPayment;
+          pinIn.addEventListener("input", () => { walletPinInput = pinIn.value; });
+          pinField.append(pinIn);
+          leftCard.append(pinField);
+        }
+      }
       amtIn.addEventListener("keydown", e => {
         if (e.key === "Enter" && !submittingPayment) {
           e.preventDefault();
@@ -2835,6 +3343,9 @@ export async function terminal(
       const banner = el("div", undefined, pending ? "pos-alert pos-alert-warn" : "pos-success-banner");
       banner.append(icon(pending ? "clock" : "badge-check"), el("span", label));
       ctrlCard.append(banner);
+      if (activeReceiptDoc.remainingWalletBalance !== undefined) {
+        ctrlCard.append(el("div", `Saldo: ${money(activeReceiptDoc.remainingWalletBalance)}`, "pos-badge pos-badge-ok"));
+      }
     }
 
     const widthRow = el("div", undefined, "pos-row-between");
@@ -3078,12 +3589,22 @@ export async function terminal(
         stats.append(tile);
         return value;
       };
-      addTile(t("Opening cash"), money(activeSession.opening_cash));
-      addTile(t("Sales"), money(activeSession.sales));
-      addTile(t("Refunds"), money(activeSession.refunds));
-      addTile(t("Cash In / Out"), money(cashMovesTotal));
+      const ss = activeSultanSettings;
+      if (!ss?.its_hide_close_register_cash_overview) {
+        addTile(t("Opening cash"), money(activeSession.opening_cash));
+        addTile(t("Cash In / Out"), money(cashMovesTotal));
+      }
+      if (ss?.its_merge_transactions_on_close) {
+        const netTx = Decimal.parse(activeSession.sales).sub(Decimal.parse(activeSession.refunds));
+        addTile(t("Net Transactions"), money(netTx));
+      } else if (!ss?.its_hide_close_register_non_cash_overview && !ss?.its_hide_close_register_non_cash) {
+        addTile(t("Sales"), money(activeSession.sales));
+        addTile(t("Refunds"), money(activeSession.refunds));
+      }
       if (activeSession.state === "closed") {
-        addTile(t("Expected cash"), money(activeSession.expected_cash));
+        if (!ss?.its_hide_close_register_cash_overview) {
+          addTile(t("Expected cash"), money(activeSession.expected_cash));
+        }
         addTile(t("Counted cash"), money(activeSession.counted_cash));
         addTile(t("Variance"), money(activeSession.cash_difference));
       }
@@ -3229,17 +3750,27 @@ export async function terminal(
             const official = await api.readReceipt(item.orderId!, activeRegister.company_id[0]);
             activeReceiptOrderId = item.orderId;
             activeReceiptQueueId = item.id;
+            const parsedCreated = official.created_at ? new Date(official.created_at.replace(" ", "T")) : null;
+            const ts = parsedCreated && !Number.isNaN(parsedCreated.getTime())
+              ? printedAt(env.editorLocale.tz, parsedCreated)
+              : printedAt(env.editorLocale.tz);
             activeReceiptDoc = buildReceiptDocument({
               decorate,
               storeName: activeRegister.name,
               registerCode: activeRegister.code,
-              cashierName: activeSession.cashier_id[1],
+              cashierName: official.employee_name || activeCashierDisplay(),
               referenceKey: item.cartKey,
               receipt: official,
               paymentMethods: activeCatalog?.payment_methods ?? [],
+              timestamp: ts,
               currencySymbol,
               currencyPosition,
               locale,
+              customerName: official.partner_name ?? item.partnerName,
+              sultanSettings: activeSultanSettings,
+              ...(item.response?.remaining_wallet_balance !== undefined
+                ? { remainingWalletBalance: item.response.remaining_wallet_balance }
+                : {}),
             });
             tab = "receipt";
             render();
@@ -3293,129 +3824,65 @@ export async function terminal(
   }
 
   function renderDevicesAndDiagnosticsView(): HTMLElement {
-    const body = el("div", undefined, "pos-body");
-    const split = el("div", undefined, "pos-split-screen");
-
-    // Left: Printers & Scanner panel
-    const devCard = el("div", undefined, "pos-card");
-    const devHead = el("div", undefined, "pos-card-header");
-    devHead.append(el("h2", t("Devices"), "pos-title"));
-    devCard.append(devHead);
-    if (bridgeCaps?.adapter === "browser") {
-      const widths = el("div", undefined, "pos-segmented");
-      for (const mm of [58, 80] as const) {
-        widths.append(button(mm + " mm", () => setPaperWidth(mm), paperWidth === mm ? "pos-btn pos-btn-active" : "pos-btn"));
-      }
-      devCard.append(widths, el("p", t("Select the thermal printer in the system dialog. On iMin, enable the compatible Android print service first."), "pos-subtitle"));
-    }
-    for (const p of bridgeCaps?.printers ?? []) {
-      const row = el("div", undefined, "pos-tender-row");
-      const cls = p.connected && p.paperStatus === "ok" ? "pos-badge pos-badge-ok" : "pos-badge pos-badge-err";
-      if (bridgeCaps?.adapter === "browser" && p.connected) {
-        row.append(el("strong", t("System print")), el("span", paperWidth + " mm", "pos-badge"));
-      } else {
-        row.append(el("strong", p.name), el("span", `${p.widthMm}mm · ${p.paperStatus}`, cls));
-      }
-      devCard.append(row);
-    }
-
-    const testRow = el("div", undefined, "pos-row");
-    const testPrintBtn = button(t("Test Print"), () => env.run(async () => {
-      if (!activeRegister || !activeSession) return;
-      const doc = buildTestReceiptDocument(activeRegister.name, activeRegister.code, activeSession.cashier_id[1], env.editorLocale.tz, decorate);
-      const printer = bridgeCaps?.printers.find(p => p.role === "receipt")?.id ?? "browser-default";
-      const job = buildReceiptPrintJob({
-        registerId: activeRegister.id,
-        printerId: printer,
-        documentId: "test",
-        receipt: doc,
-        widthMm: paperWidth,
-        copyStatus: "test",
-        attemptKey: newRequestId().slice(0, 8),
-        openDrawer: false,
-      });
-      const rec = await bridge.submitPrint(job);
-      printJobs.unshift(rec);
-      render();
-    }), "pos-btn");
-    testPrintBtn.prepend(icon("printer"));
-
-    const testScanBtn = button(testScanMode ? t("Exit Test Scan") : t("Test Scan"), () => {
-      testScanMode = !testScanMode;
-      render();
-    }, testScanMode ? "pos-btn pos-btn-active" : "pos-btn");
-    testScanBtn.prepend(icon("scan-barcode"));
-    testRow.append(testPrintBtn, testScanBtn);
-    devCard.append(testRow);
-
-    if (testScanMode || lastTestScan) {
-      devCard.append(el("div", t("Last test scan: {value}", { value: lastTestScan || t("(scan a barcode now)") }), "pos-badge pos-badge-accent"));
-    }
-
-    if (printJobs.length > 0) {
-      devCard.append(el("span", t("Recent Print Jobs"), "pos-section-label"));
-      const jobList = el("div", undefined, "pos-tender-list");
-      for (const job of printJobs.slice(0, 10)) {
-        const row = el("div", undefined, "pos-tender-row");
-        row.append(
-          el("span", `${job.document_kind} #${job.document_id} (${job.copy_status})`),
-          el("span", job.status, job.status === "confirmed" || job.status === "handed_off" ? "pos-badge pos-badge-ok" : "pos-badge pos-badge-err"),
-        );
-        if (job.error) row.append(el("span", job.error, "pos-subtitle"));
-        jobList.append(row);
-      }
-      devCard.append(jobList);
-    }
-
-    // Right: Diagnostics & Register Events Feed (Tahap 5)
-    const diagCard = el("div", undefined, "pos-card");
-    const diagHead = el("div", undefined, "pos-card-header");
-    diagHead.append(el("h2", t("Diagnostics"), "pos-title"));
-    diagCard.append(diagHead);
-    const dl = el("dl", undefined, "pos-card-meta");
-    const add = (k: string, v: string) => { dl.append(el("dt", k), el("dd", v)); };
-    const catAgeSec = activeCatalog ? Math.round((Date.now() - activeCatalog.fetched_at_ms) / 1000) : null;
-    add(t("Catalog age"), activeCatalog ? `#${activeCatalog.catalog_id} · ${catAgeSec}s` : "—");
-    add(t("Queue depth"), `${queueDiag.pendingCount}${queueDiag.oldestPendingAgeMs !== null ? ` (${Math.round(queueDiag.oldestPendingAgeMs / 1000)}s)` : ""}`);
-    add(t("Last ACK latency"), queueDiag.lastAckLatencyMs !== null ? `${queueDiag.lastAckLatencyMs} ms` : "—");
-    add(t("Last Request ID"), queueDiag.lastRequestId ?? "—");
-    add(t("Persistent storage"), storage.durable ? "IndexedDB" : t("Memory (offline cash blocked)"));
-    diagCard.append(dl);
-
-    const drainBtn = button(
-      drainModePaused ? t("Resume sales") : t("Pause new sales (drain mode)"),
-      () => { drainModePaused = !drainModePaused; render(); },
-      drainModePaused ? "pos-btn pos-btn-primary" : "pos-btn",
-    );
-    diagCard.append(drainBtn);
-
-    const evHead = el("div", undefined, "pos-row-between");
-    evHead.append(
-      el("span", `${t("Register Events")} (cursor ${eventCursor})`, "pos-section-label"),
-      button(t("Poll Events"), () => env.run(pollEventsNow), "pos-btn pos-btn-sm"),
-    );
-    diagCard.append(evHead);
-    if (registerEvents.length > 0) {
-      const wrap = el("div", undefined, "pos-table-wrap");
-      const tbl = el("table", undefined, "pos-table");
-      const tb = el("tbody");
-      for (const ev of registerEvents.slice(0, 15)) {
-        const tr = el("tr");
-        tr.append(
-          el("td", String(ev.sequence)),
-          el("td", ev.type),
-          el("td", `${ev.resource.model}#${ev.resource.id}`),
-        );
-        tb.append(tr);
-      }
-      tbl.append(tb);
-      wrap.append(tbl);
-      diagCard.append(wrap);
-    }
-
-    split.append(devCard, diagCard);
-    body.append(split);
-    return body;
+    const catalogAgeSec = activeCatalog ? Math.round((Date.now() - activeCatalog.fetched_at_ms) / 1000) : null;
+    return renderDevicesPanel({
+      bridge,
+      bridgeCaps,
+      paperWidth,
+      activeRegister,
+      cashierName: activeCashierDisplay(),
+      timeZone: env.editorLocale.tz,
+      printJobs,
+      lastConnectionCheck,
+      testScanMode,
+      lastTestScan,
+      diagnostics: {
+        catalogId: activeCatalog?.catalog_id ?? null,
+        catalogAgeSec,
+        pendingCount: queueDiag.pendingCount,
+        oldestPendingAgeMs: queueDiag.oldestPendingAgeMs,
+        lastAckLatencyMs: queueDiag.lastAckLatencyMs,
+        lastRequestId: queueDiag.lastRequestId,
+        storageDurable: storage.durable,
+        drainModePaused,
+        eventCursor,
+        registerEvents,
+      },
+      ...(decorate ? { decorate } : {}),
+      onPaperWidthChange: width => {
+        setPaperWidth(width);
+      },
+      onBridgeUpdated: (caps, check) => {
+        bridgeCaps = caps;
+        if (check !== undefined) lastConnectionCheck = check;
+        render();
+      },
+      onPrintJob: rec => {
+        printJobs.unshift(rec);
+        if (rec.error) {
+          alertMessage = { kind: "warn", text: `Print status (${rec.status}): ${rec.error}` };
+        } else {
+          clearAlert();
+          announce(`Print job ${rec.status}`);
+        }
+        render();
+      },
+      onToggleTestScan: () => {
+        testScanMode = !testScanMode;
+        render();
+      },
+      onToggleDrainMode: () => {
+        drainModePaused = !drainModePaused;
+        render();
+      },
+      onPollEvents: () => env.run(pollEventsNow),
+      onError: err => {
+        setError(err);
+      },
+      onAnnounce: msg => {
+        announce(msg);
+      },
+    });
   }
 
   function syncErpControls(isStandalone: boolean): void {
@@ -3429,6 +3896,147 @@ export async function terminal(
     const refreshBtn = button(t("Refresh"), () => env.run(() => loadRegistersScreen()), "erp-button");
     refreshBtn.prepend(icon("refresh-cw"));
     env.controls.append(refreshBtn);
+  }
+
+  function renderAuthModal(modal: ShiftAuthModalState): HTMLElement {
+    const backdrop = el("div", undefined, "pos-modal-backdrop");
+    const dialog = el("form", undefined, "pos-modal");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    const isOpening = modal.mode === "instant_open" || modal.mode === "open_scheduled";
+    const needsPin = Boolean(modal.register.module_pos_hr) || modal.mode === "resume_pin" || modal.mode === "switch_crew";
+    const titleText =
+      modal.mode === "instant_open"
+        ? `${t("Open Register")} — ${modal.register.name}`
+        : modal.mode === "open_scheduled"
+          ? `${t("Open Shift")} — ${modal.register.name}`
+          : modal.mode === "resume_pin"
+            ? `${t("Enter Register")} — ${modal.register.name}`
+            : t("Switch Crew");
+
+    dialog.setAttribute("aria-label", titleText);
+    const head = el("div", undefined, "pos-modal-head");
+    head.append(
+      el("h2", titleText, "pos-title"),
+      button("×", () => {
+        if (modal.submitting) return;
+        authModal = null;
+        render();
+      }, "pos-btn pos-btn-ghost pos-btn-sm"),
+    );
+
+    const body = el("div", undefined, "pos-modal-body");
+    if (modal.mode === "switch_crew" && activeSession) {
+      body.append(el("p", `${t("Current cashier")}: ${activeCashierDisplay()}`, "pos-subtitle"));
+    }
+    if (modal.error) {
+      const errBox = el("div", modal.error, "pos-alert pos-alert-error");
+      errBox.setAttribute("role", "alert");
+      body.append(errBox);
+    }
+
+    if (needsPin) {
+      const pinField = el("div", undefined, "pos-field");
+      pinField.append(el("label", t("Employee PIN")));
+      const pinIn = document.createElement("input");
+      pinIn.type = "password";
+      pinIn.inputMode = "numeric";
+      pinIn.autocomplete = "off";
+      pinIn.className = "pos-input";
+      pinIn.placeholder = t("Enter employee PIN");
+      pinIn.dataset["posAuthPin"] = "true";
+      pinIn.value = modal.pin;
+      pinIn.disabled = modal.submitting;
+      pinIn.addEventListener("input", () => {
+        modal.pin = pinIn.value;
+        if (modal.ambiguousEmployees.length > 0) {
+          modal.ambiguousEmployees = [];
+          modal.selectedEmployeeId = null;
+        }
+        modal.error = null;
+      });
+      pinField.append(pinIn);
+      body.append(pinField);
+
+      if (modal.ambiguousEmployees.length > 0) {
+        const empField = el("div", undefined, "pos-field");
+        empField.append(el("label", t("Select employee")));
+        const sel = document.createElement("select");
+        sel.className = "pos-select";
+        sel.dataset["posAuthEmployee"] = "true";
+        sel.append(new Option(t("Select employee"), ""));
+        for (const emp of modal.ambiguousEmployees) {
+          sel.append(new Option(emp.name, String(emp.id)));
+        }
+        sel.value = modal.selectedEmployeeId ? String(modal.selectedEmployeeId) : "";
+        sel.disabled = modal.submitting;
+        sel.addEventListener("change", () => {
+          modal.selectedEmployeeId = sel.value ? Number(sel.value) : null;
+        });
+        empField.append(sel);
+        body.append(empField);
+      }
+    }
+
+    if (isOpening && modal.register.cash_control !== false) {
+      const cashField = el("div", undefined, "pos-field");
+      cashField.append(el("label", t("Opening cash")));
+      const cashIn = document.createElement("input");
+      cashIn.type = "text";
+      cashIn.inputMode = "decimal";
+      cashIn.className = "pos-input pos-num";
+      cashIn.placeholder = t("Opening cash");
+      cashIn.dataset["posAuthCash"] = "true";
+      cashIn.value = modal.openingCash;
+      cashIn.disabled = modal.submitting;
+      cashIn.addEventListener("input", () => {
+        modal.openingCash = cashIn.value;
+      });
+      cashField.append(cashIn);
+
+      const noteField = el("div", undefined, "pos-field");
+      noteField.append(el("label", t("Opening note")));
+      const noteIn = document.createElement("textarea");
+      noteIn.className = "pos-textarea";
+      noteIn.placeholder = t("Opening note");
+      noteIn.dataset["posAuthNote"] = "true";
+      noteIn.value = modal.openingNote;
+      noteIn.disabled = modal.submitting;
+      noteIn.addEventListener("input", () => {
+        modal.openingNote = noteIn.value;
+      });
+      noteField.append(noteIn);
+      body.append(cashField, noteField);
+    }
+
+    const actions = el("div", undefined, "pos-modal-actions");
+    const cancelBtn = button(t("Cancel"), () => {
+      if (modal.submitting) return;
+      authModal = null;
+      render();
+    }, "pos-btn");
+    cancelBtn.disabled = modal.submitting;
+    const submitLabel =
+      modal.mode === "instant_open"
+        ? t("Open Register")
+        : modal.mode === "open_scheduled"
+          ? t("Open Shift")
+          : modal.mode === "resume_pin"
+            ? t("Enter Register")
+            : t("Switch Crew");
+    const submitBtn = el("button", submitLabel, "pos-btn pos-btn-primary");
+    submitBtn.type = "submit";
+    submitBtn.dataset["posAuthSubmit"] = "true";
+    submitBtn.disabled = modal.submitting;
+    actions.append(cancelBtn, submitBtn);
+
+    dialog.addEventListener("submit", e => {
+      e.preventDefault();
+      void env.run(() => submitAuthModal());
+    });
+    dialog.append(head, body, actions);
+    backdrop.append(dialog);
+    return backdrop;
   }
 
   function render(): void {
@@ -3464,6 +4072,9 @@ export async function terminal(
       case "cash": root.append(renderCashAndCloseView()); break;
       case "queue": root.append(renderQueueView()); break;
       case "devices": root.append(renderDevicesAndDiagnosticsView()); break;
+    }
+    if (authModal) {
+      root.append(renderAuthModal(authModal));
     }
     if (tab === "sell") {
       const scroll = root.querySelector<HTMLElement>(".pos-pane-cart .pos-order-scroll");
@@ -3526,7 +4137,11 @@ export async function terminal(
         ? sessions.find(s => s.id === targetSessionId)
         : sessions.find(s => s.state === "open");
       if (shift && shift.state === "open") {
-        await enterSession(reg, shift);
+        if (reg.module_pos_hr) {
+          openAuthModal("resume_pin", reg, shift);
+        } else {
+          await enterSession(reg, shift);
+        }
       }
     }
   }

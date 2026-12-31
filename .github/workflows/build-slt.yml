@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: Build SLT Release (Debian Trixie)
+
+on:
+  push:
+    branches:
+      - slt
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to publish (default: slt-latest)"
+        required: false
+        default: "slt-latest"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-slt-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free runner disk space for Rust release build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Checkout slt branch
+        uses: actions/checkout@v4
+
+      - name: Prepare cache directories
+        run: |
+          mkdir -p "${{ runner.temp }}/cargo/registry" "${{ runner.temp }}/cargo/git" "${{ runner.temp }}/target" "${{ runner.temp }}/out"
+
+      - name: Cache Cargo registry & release build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/cargo/registry/index
+            ${{ runner.temp }}/cargo/registry/cache
+            ${{ runner.temp }}/cargo/git/db
+            ${{ runner.temp }}/target/release/deps
+            ${{ runner.temp }}/target/release/build
+            ${{ runner.temp }}/target/release/.fingerprint
+          key: slt-trixie-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            slt-trixie-cargo-
+
+      - name: Build binary and human-ui inside Debian 13 (trixie-slim)
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -v "${{ runner.temp }}/cargo:/cargo" \
+            -v "${{ runner.temp }}/target:/target" \
+            -v "${{ runner.temp }}/out:/out" \
+            -e CARGO_HOME=/cargo \
+            -e CARGO_TARGET_DIR=/target \
+            -e RUSTUP_HOME=/usr/local/rustup \
+            -e DEBIAN_FRONTEND=noninteractive \
+            docker.io/library/debian:trixie-slim \
+            /bin/bash -c '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                binutils build-essential ca-certificates clang cmake curl git lld pkg-config python3 libssl-dev
+              rm -rf /var/lib/apt/lists/*
+
+              export PATH="/cargo/bin:$PATH"
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+              cd /src
+              rustup show active-toolchain
+              cargo --version
+              rustc --version
+
+              curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+              apt-get install -y --no-install-recommends nodejs
+              rm -rf /var/lib/apt/lists/*
+              corepack enable
+              corepack prepare pnpm@10.34.7 --activate
+              node --version
+              pnpm --version
+
+              cargo build --locked --release \
+                -p erp-cli --bin erp \
+                -p erp-ui-compiler-cli --bin erp-ui-compile \
+                --config '\''target."cfg(target_arch=\"x86_64\")".rustflags=["--cfg","poly1305_backend=\"soft\""]'\''
+
+              echo "=== Binary GLIBC symbols ==="
+              objdump -T /target/release/erp | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 10
+
+              pnpm --dir /src/web install --frozen-lockfile
+              pnpm --dir /src/web exec tsc -p ../addons/point_of_sale/static/tsconfig.json --noEmit
+              ERP_UI_COMPILER=/target/release/erp-ui-compile node /src/web/scripts/build-human-ui.mjs --addons all
+              test -f /src/web/dist/human-ui/manifest.json
+
+              rm -rf /tmp/pkg && mkdir -p /tmp/pkg/bin /tmp/pkg/assets
+              cp -a /target/release/erp /tmp/pkg/bin/erp
+              cp -a /src/web/dist/human-ui/. /tmp/pkg/assets/
+              tar -czf /out/erp-slt-linux-x86_64.tar.gz -C /tmp/pkg bin assets
+              (cd /out && sha256sum erp-slt-linux-x86_64.tar.gz > checksums.sha256)
+              ls -lh /out/erp-slt-linux-x86_64.tar.gz /out/checksums.sha256
+            '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ inputs.release_tag || 'slt-latest' }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::8}"
+          NOTES="Automated Debian 13 (trixie-slim, GLIBC 2.41) build from branch \`slt\` commit \`${SHORT_SHA}\`."
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" \
+              "${{ runner.temp }}/out/erp-slt-linux-x86_64.tar.gz" \
+              "${{ runner.temp }}/out/checksums.sha256" \
+              --clobber
+            gh release edit "$REL_TAG" --target "${{ github.sha }}" --notes "$NOTES"
+          else
+            gh release create "$REL_TAG" \
+              "${{ runner.temp }}/out/erp-slt-linux-x86_64.tar.gz" \
+              "${{ runner.temp }}/out/checksums.sha256" \
+              --target "${{ github.sha }}" \
+              --title "SLT Build (${REL_TAG})" \
+              --notes "$NOTES"
+          fi

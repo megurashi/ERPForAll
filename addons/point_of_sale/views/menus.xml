@@ -41,6 +41,7 @@
       <menuitem id="menu_methods" name="Payment Methods" sequence="1" action="method_window" />
       <menuitem id="menu_programs" name="Membership Programs" sequence="2" action="membership.action_programs" />
       <menuitem id="menu_rewards" name="Membership Rewards" sequence="3" action="membership.action_rewards" />
+      <menuitem id="menu_pos_categories" name="POS Categories" sequence="4" action="pos_category_window" />
     </menuitem>
   </menuitem>
   <record id="menu_overview" model="ir.ui.menu">
@@ -135,6 +136,9 @@
   </record>
   <record id="menu_rewards" model="ir.ui.menu">
     <field name="web_icon">lucide:gift</field>
+  </record>
+  <record id="menu_pos_categories" model="ir.ui.menu">
+    <field name="web_icon">lucide:folder-tree</field>
   </record>
   <record id="menu_usage_report" model="ir.ui.menu"><field name="web_icon">lucide:tags</field></record>
 </erp>

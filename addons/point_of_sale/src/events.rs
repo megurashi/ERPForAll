@@ -34,6 +34,7 @@ pub struct PosRegisterEvent {
 pub(crate) enum Fact {
     Opened,
     Closed,
+    CashierSwitched(i64),
     CashMoved(i64),
     ReviewRequired(i64),
     Paid(i64),
@@ -45,6 +46,7 @@ impl Fact {
         match self {
             Self::Opened => ("shift.opened", "pos.session", session_id),
             Self::Closed => ("shift.closed", "pos.session", session_id),
+            Self::CashierSwitched(id) => ("cashier.switched", "hr.employee", id),
             Self::CashMoved(id) => ("cash.moved", "pos.cash.event", id),
             Self::ReviewRequired(id) => ("receipt.review_required", "pos.order", id),
             Self::Paid(id) => ("receipt.paid", "pos.order", id),
@@ -196,6 +198,10 @@ mod tests {
         for (fact, expected) in [
             (Fact::Opened, ("shift.opened", "pos.session", 11)),
             (Fact::Closed, ("shift.closed", "pos.session", 11)),
+            (
+                Fact::CashierSwitched(9),
+                ("cashier.switched", "hr.employee", 9),
+            ),
             (Fact::CashMoved(21), ("cash.moved", "pos.cash.event", 21)),
             (
                 Fact::ReviewRequired(31),

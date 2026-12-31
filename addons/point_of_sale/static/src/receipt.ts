@@ -6,7 +6,7 @@
 import {displayLines} from "./offline-pricing.js";
 import { el, t } from "@erpforall/client";
 import { Decimal, formatMoney } from "./decimal.js";
-import type { CatalogPaymentMethod, OrderState, QuotedLine, ReceiptResponse } from "./wire.js";
+import type { CatalogPaymentMethod, OrderState, QuotedLine, ReceiptResponse, SultanPosSettings } from "./wire.js";
 
 import type { PosOrderLineRecord } from "./api.js";
 
@@ -75,6 +75,7 @@ export interface ReceiptDocument {
   readonly duplicateReason?: string;
   readonly duplicateAt?: string;
   readonly originalReceipt?: string;
+  readonly customerName?: string;
   readonly maskedMemberCard?: string;
   readonly rounding: string;
   readonly currencySymbol: string;
@@ -87,10 +88,32 @@ export interface ReceiptDocument {
   readonly total: string;
   readonly change: string;
   readonly cashRounding?: string;
-  readonly payments: readonly { readonly label: string; readonly amount: string }[];
+  readonly payments: readonly { readonly label: string; readonly amount: string; readonly isWallet?: boolean }[];
   readonly issuedVoucherCode?: string;
   /** Set when the document hands over a voucher and sells nothing. */
   readonly issuedVoucher?: { readonly value: string; readonly expires: string };
+  readonly sultanSettings?: SultanPosSettings;
+  readonly remainingWalletBalance?: string;
+}
+
+function formatIdDate(ts: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::\d{2})?.*)?$/.exec(ts.trim());
+  if (!m) return ts;
+  return m[4] && m[5] ? `${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}` : `${m[3]}/${m[2]}/${m[1]}`;
+}
+
+export function companyContactLines(ss?: SultanPosSettings): readonly string[] {
+  if (!ss) return [];
+  const lines: string[] = [];
+  const street = [ss.company_street?.trim(), ss.company_street2?.trim()].filter(Boolean).join(", ");
+  if (street) lines.push(street);
+  const cityZip = [ss.company_city?.trim(), ss.company_zip?.trim()].filter(Boolean).join(" ");
+  if (cityZip) lines.push(cityZip);
+  if (ss.company_phone?.trim()) lines.push(`Tel: ${ss.company_phone.trim()}`);
+  const webEmail = [ss.company_email?.trim(), ss.company_website?.trim()].filter(Boolean).join(" · ");
+  if (webEmail) lines.push(webEmail);
+  if (ss.company_vat?.trim()) lines.push(`NPWP: ${ss.company_vat.trim()}`);
+  return lines;
 }
 
 export function maskMemberCard(cardNumber: string | null | undefined): string | undefined {
@@ -113,11 +136,14 @@ export function buildReceiptDocument(input: {
   currencyPosition?: "before" | "after";
   locale?: string;
   originalReceipt?: string;
+  customerName?: string | null;
   memberCard?: string | null;
   issuedVoucherCode?: string;
+  sultanSettings?: SultanPosSettings;
+  remainingWalletBalance?: string;
 }): ReceiptDocument {
-  const methodNames = new Map<number, string>();
-  for (const m of input.paymentMethods) methodNames.set(m.id, m.name);
+  const methodMap = new Map<number, CatalogPaymentMethod>();
+  for (const m of input.paymentMethods) methodMap.set(m.id, m);
 
   let subtotal = Decimal.ZERO;
   for (const l of displayLines(input.receipt.lines)) {
@@ -126,17 +152,26 @@ export function buildReceiptDocument(input: {
     }
   }
 
+  const ss = input.sultanSettings;
+  const effectiveStoreName =
+    ss?.its_enable_custom_receipt_name && ss.its_custom_receipt_name?.trim()
+      ? ss.its_custom_receipt_name.trim()
+      : input.storeName;
+  const rawTs = input.timestamp ?? input.receipt.business_date;
+  const timestamp = ss?.its_enable_id_date_format ? formatIdDate(rawTs) : rawTs;
+
   return {
     ...(input.decorate ? { [decoration]: input.decorate } : {}),
-    storeName: input.storeName,
+    storeName: effectiveStoreName,
     registerCode: input.registerCode,
     receiptNumber: input.receipt.receipt,
     referenceKey: input.referenceKey,
     cashierName: input.cashierName,
-    timestamp: input.timestamp ?? input.receipt.business_date,
+    timestamp,
     state: input.receipt.state,
     duplicate: false,
     ...(input.originalReceipt ? { originalReceipt: input.originalReceipt } : {}),
+    ...(input.customerName?.trim() ? { customerName: input.customerName.trim() } : {}),
     ...(input.memberCard ? { maskedMemberCard: maskMemberCard(input.memberCard) } : {}),
     rounding: input.receipt.rounding,
     currencySymbol: input.currencySymbol ?? "Rp",
@@ -149,11 +184,19 @@ export function buildReceiptDocument(input: {
     total: input.receipt.signed_total,
     change: input.receipt.change,
     ...(input.receipt.cash_rounding !== undefined ? { cashRounding: input.receipt.cash_rounding } : {}),
-    payments: input.receipt.payments.map(p => ({
-      label: methodNames.get(p.method_id) ?? `#${p.method_id}`,
-      amount: p.amount,
-    })),
+    payments: input.receipt.payments.map(p => {
+      const m = methodMap.get(p.method_id);
+      return {
+        label: m?.name ?? `#${p.method_id}`,
+        amount: p.amount,
+        ...(m?.is_wallet_journal ? { isWallet: true } : {}),
+      };
+    }),
     ...(input.issuedVoucherCode ? { issuedVoucherCode: input.issuedVoucherCode } : {}),
+    ...(ss ? { sultanSettings: ss } : {}),
+    ...(input.remainingWalletBalance !== undefined
+      ? { remainingWalletBalance: input.remainingWalletBalance }
+      : {}),
   };
 }
 
@@ -220,6 +263,9 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
   paper.setAttribute("data-paper-width", String(widthMm));
   paper.setAttribute("aria-label", `${t("Receipt")} ${doc.receiptNumber}`);
 
+  if (doc.sultanSettings?.its_env_mode === "development") {
+    paper.append(el("div", "[MODE UJI COBA / DEV]", "pos-receipt-banner"));
+  }
   if (doc.state === "test") {
     paper.append(el("div", t("*** TEST PRINT ***"), "pos-receipt-banner"));
   } else if (doc.state === "offline_pending") {
@@ -235,13 +281,23 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
   }
 
   const head = el("header", undefined, "pos-receipt-head");
+  head.append(el("h3", doc.storeName));
+  for (const contactLine of companyContactLines(doc.sultanSettings)) {
+    head.append(el("div", contactLine, "pos-receipt-meta"));
+  }
+  if (doc.sultanSettings?.receipt_header?.trim()) {
+    for (const hline of doc.sultanSettings.receipt_header.trim().split(/\r?\n/)) {
+      if (hline.trim()) head.append(el("div", hline.trim(), "pos-receipt-meta"));
+    }
+  }
   head.append(
-    el("h3", doc.storeName),
     el("div", `${doc.registerCode} · ${doc.timestamp}`, "pos-receipt-meta"),
     el("div", doc.receiptNumber, "pos-receipt-no"),
     el("div", `${t("Cashier")}: ${doc.cashierName}`, "pos-receipt-meta"),
-    el("div", `Ref: ${doc.referenceKey}`, "pos-receipt-meta"),
   );
+  if (doc.customerName) {
+    head.append(el("div", `${t("Customer")}: ${doc.customerName}`, "pos-receipt-meta"));
+  }
   if (doc.originalReceipt) {
     head.append(el("div", `${t("Original receipt")}: ${doc.originalReceipt}`, "pos-receipt-meta"));
   }
@@ -289,7 +345,9 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
     r.append(el("span", label), el(strong ? "strong" : "span", val, "pos-num"));
     totals.append(r);
   };
-  addRow(t("Subtotal"), money(doc.subtotal));
+  if (!doc.sultanSettings?.its_hide_receipt_subtotal) {
+    addRow(t("Subtotal"), money(doc.subtotal));
+  }
   if (!Decimal.parse(doc.discount).isZero()) addRow(t("Discount"), `-${money(doc.discount)}`);
   if (!Decimal.parse(doc.tax).isZero()) addRow(t("Tax"), money(doc.tax));
   const adjustment = Decimal.parse(doc.cashRounding ?? "0");
@@ -304,8 +362,14 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
 
   const tenders = el("div", undefined, "pos-receipt-tenders");
   for (const p of doc.payments) {
+    if (doc.sultanSettings?.its_hide_wallet_payment_line && p.isWallet) continue;
     const r = el("div", undefined, "pos-receipt-row");
     r.append(el("span", p.label), el("span", money(p.amount), "pos-num"));
+    tenders.append(r);
+  }
+  if (doc.sultanSettings?.its_show_remaining_wallet_balance && doc.remainingWalletBalance !== undefined) {
+    const r = el("div", undefined, "pos-receipt-row");
+    r.append(el("span", "Sisa Saldo Wallet"), el("strong", money(doc.remainingWalletBalance), "pos-num"));
     tenders.append(r);
   }
   if (!Decimal.parse(doc.change).isZero()) {
@@ -317,6 +381,13 @@ export function renderReceiptElement(doc: ReceiptDocument, widthMm: PaperWidthMm
 
   if (doc.issuedVoucherCode) {
     paper.append(el("div", `${t("Voucher")}: ${doc.issuedVoucherCode}`, "pos-receipt-voucher"));
+  }
+  if (doc.sultanSettings?.receipt_footer?.trim()) {
+    const foot = el("footer", undefined, "pos-receipt-head");
+    for (const fline of doc.sultanSettings.receipt_footer.trim().split(/\r?\n/)) {
+      if (fline.trim()) foot.append(el("div", fline.trim(), "pos-receipt-meta"));
+    }
+    paper.append(foot);
   }
   doc[decoration]?.(paper, widthMm, {
     storeName: doc.storeName, registerCode: doc.registerCode, receiptNumber: doc.receiptNumber,

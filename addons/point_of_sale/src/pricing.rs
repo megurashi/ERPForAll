@@ -72,14 +72,22 @@ async fn item(config: &Records, tx: &mut Transaction, pid: i64) -> Result<J> {
     } else {
         Some(relation(sup.cell(tx, "partner_id").await?)?)
     };
-    let tracking = text(
-        p.related(tx, "product_tmpl_id")
-            .await?
-            .cell(tx, "tracking")
-            .await?,
-    )?;
+    let tmpl_rec = p.related(tx, "product_tmpl_id").await?;
+    let tracking = text(tmpl_rec.cell(tx, "tracking").await?)?;
+    let pos_categ_ids = if env
+        .registry()
+        .model("product.template")
+        .is_some_and(|spec| spec.field("pos_categ_ids").is_some())
+    {
+        match tmpl_rec.sudo(true).cell(tx, "pos_categ_ids").await? {
+            Cell::Ids(v) => v.iter().map(|id| id.get()).collect::<Vec<i64>>(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     Ok(
-        json!({"tracking":tracking,"income_account_id":relation(config.cell(tx,"income_account_id").await?)?,"product_id":pid,"name":text(p.cell(tx,"display_name").await?)?,"uom_id":relation(p.cell(tx,"uom_id").await?)?,"storable":p.cell(tx,"is_storable").await?==Cell::Bool(true),"supplier_id":supplier,"tax_ids":admitted,"taxes":snap,"barcode":match p.cell(tx,"barcode").await?{Cell::Str(v)=>Some(v.to_string()),_=>None}}),
+        json!({"tracking":tracking,"income_account_id":relation(config.cell(tx,"income_account_id").await?)?,"product_id":pid,"name":text(p.cell(tx,"display_name").await?)?,"uom_id":relation(p.cell(tx,"uom_id").await?)?,"storable":p.cell(tx,"is_storable").await?==Cell::Bool(true),"supplier_id":supplier,"tax_ids":admitted,"taxes":snap,"pos_categ_ids":pos_categ_ids,"barcode":match p.cell(tx,"barcode").await?{Cell::Str(v)=>Some(v.to_string()),_=>None}}),
     )
 }
 async fn price(
@@ -386,12 +394,125 @@ pub(crate) async fn catalog(
             .await?,
     )?;
     let mut methods = Vec::new();
+    let pm_has_wallet = env
+        .registry()
+        .model("pos.payment.method")
+        .is_some_and(|spec| spec.field("is_wallet_journal").is_some());
     for m in cfg.related(tx, "payment_method_ids").await?.iter() {
         if m.cell(tx, "active").await? == Cell::Bool(true) {
-            methods.push(json!({"id":m.int()?,"code":text(m.cell(tx,"code").await?)?,"name":text(m.cell(tx,"name").await?)?,"kind":text(m.cell(tx,"kind").await?)?}));
+            let mut row = json!({"id":m.int()?,"code":text(m.cell(tx,"code").await?)?,"name":text(m.cell(tx,"name").await?)?,"kind":text(m.cell(tx,"kind").await?)?});
+            if pm_has_wallet {
+                let is_wallet = m.cell(tx, "is_wallet_journal").await? == Cell::Bool(true);
+                row["is_wallet_journal"] = json!(is_wallet);
+            }
+            methods.push(row);
         }
     }
-    let mut doc = json!({"items":items,"gift_items":gift_items,"payment_methods":methods,"promotion":promo,"date":date.to_string(),"store":store,"rounding":rounding.to_string()});
+    let cfg_spec = env.registry().model("pos.config");
+    let has_cfg_field = |name: &str| cfg_spec.is_some_and(|s| s.field(name).is_some());
+    let mut sultan_settings = serde_map();
+    for flag in [
+        "its_show_remaining_wallet_balance",
+        "its_hide_wallet_payment_line",
+        "its_bypass_wallet_pin",
+        "its_hide_close_register_cash_overview",
+        "its_hide_close_register_non_cash_overview",
+        "its_hide_close_register_non_cash",
+        "its_hide_close_register_cash_copy",
+        "its_hide_close_register_payment_delete",
+        "its_merge_transactions_on_close",
+        "its_enable_id_date_format",
+        "its_hide_zero_taxes",
+        "its_enable_custom_receipt_name",
+        "its_hide_receipt_subtotal",
+        "its_hide_receipt_qr_code",
+    ] {
+        if has_cfg_field(flag) {
+            let v = cfg.cell(tx, flag).await? == Cell::Bool(true);
+            sultan_settings.insert(flag.to_owned(), json!(v));
+        }
+    }
+    if has_cfg_field("deposit_product_id") {
+        let dep = match cfg.cell(tx, "deposit_product_id").await? {
+            Cell::Id(id) => json!(id),
+            _ => J::Null,
+        };
+        sultan_settings.insert("deposit_product_id".to_owned(), dep);
+    }
+    if has_cfg_field("its_custom_receipt_name") {
+        let name = match cfg.cell(tx, "its_custom_receipt_name").await? {
+            Cell::Str(s) => json!(s.as_ref()),
+            _ => J::Null,
+        };
+        sultan_settings.insert("its_custom_receipt_name".to_owned(), name);
+    }
+    for str_field in [
+        "its_env_mode",
+        "its_dev_wa_phone",
+        "receipt_header",
+        "receipt_footer",
+    ] {
+        if has_cfg_field(str_field) {
+            let val = match cfg.cell(tx, str_field).await? {
+                Cell::Str(s) if !s.trim().is_empty() => json!(s.as_ref()),
+                _ => J::Null,
+            };
+            sultan_settings.insert(str_field.to_owned(), val);
+        }
+    }
+    if let Ok(comp_rec) = env.sudo(true).records("res.company")?.browse([company]) {
+        if let Ok(Cell::Str(cname)) = comp_rec.cell(tx, "name").await {
+            if !cname.trim().is_empty() {
+                sultan_settings.insert("company_name".to_owned(), json!(cname.as_ref()));
+            }
+        }
+        if let Ok(cp) = comp_rec.related(tx, "partner_id").await {
+            for (pf, key) in [
+                ("street", "company_street"),
+                ("street2", "company_street2"),
+                ("city", "company_city"),
+                ("zip", "company_zip"),
+                ("phone", "company_phone"),
+                ("email", "company_email"),
+                ("website", "company_website"),
+                ("vat", "company_vat"),
+            ] {
+                if let Ok(Cell::Str(val)) = cp.cell(tx, pf).await {
+                    if !val.trim().is_empty() {
+                        sultan_settings.insert(key.to_owned(), json!(val.as_ref()));
+                    }
+                }
+            }
+        }
+    }
+    let mut categories = Vec::new();
+    if env.registry().model("pos.category").is_some() {
+        let cat_records = env
+            .records("pos.category")?
+            .search_with(
+                tx,
+                &Domain::condition("active", Operator::Eq, true)?,
+                &erp_sdk::SearchOptions::new().order("sequence asc, name asc, id asc"),
+            )
+            .await?;
+        for c in cat_records.iter() {
+            let parent_id = match c.cell(tx, "parent_id").await? {
+                Cell::Id(pid) => Some(pid),
+                _ => None,
+            };
+            let seq = match c.cell(tx, "sequence").await? {
+                Cell::Int(n) => n,
+                _ => 10,
+            };
+            categories.push(json!({
+                "id": c.int()?,
+                "name": text(c.cell(tx, "name").await?)?,
+                "parent_id": parent_id,
+                "sequence": seq,
+            }));
+        }
+    }
+    let mut doc = json!({"items":items,"gift_items":gift_items,"categories":categories,"payment_methods":methods,"promotion":promo,"date":date.to_string(),"store":store,"rounding":rounding.to_string()});
     if let Some(rule) = crate::rounding::rule(&cfg, tx).await? {
         doc["cash_rule"] = rule;
     }
@@ -425,9 +546,12 @@ pub(crate) async fn catalog(
             .collect::<Result<Vec<_>>>()?,
         None => Vec::new(),
     };
-    let mut output = json!({"version":if bundles{2}else{1},"catalog_id":version,"previous_id":previous,"business_date":date.to_string(),"currency_id":currency,"rounding":rounding.to_string(),"products":visible,"gift_products":gift_products,"removed_product_ids":removed,"payment_methods":methods,"promotion":promotion});
+    let mut output = json!({"version":if bundles{2}else{1},"catalog_id":version,"previous_id":previous,"business_date":date.to_string(),"currency_id":currency,"rounding":rounding.to_string(),"products":visible,"gift_products":gift_products,"removed_product_ids":removed,"categories":categories,"payment_methods":methods,"promotion":promotion});
     if let Some(rule) = doc.get("cash_rule") {
         output["cash_rule"] = crate::rounding::public_rule(rule);
+    }
+    if !sultan_settings.is_empty() {
+        output["sultan_settings"] = J::Object(sultan_settings);
     }
     Ok(output)
 }

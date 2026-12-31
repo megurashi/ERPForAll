@@ -4,14 +4,139 @@
 
 use std::collections::BTreeSet;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use erp_addon_base::{ImageMixin, ResPartner};
 use erp_addon_mail::{MailActivityMixin, MailThread};
 use erp_sdk::prelude::*;
 use erp_sdk::{Operation, ValueMap};
+use subtle::ConstantTimeEq as _;
 
 use crate::counts::{as_field, count_by};
 use crate::version::{current_contracts, reopen_contracts};
 use crate::{HIERARCHY_DEPTH_KEY, ORG_CHART_ROWS_KEY, count_parameter};
+
+const PBKDF2_SHA256_PREFIX: &str = "$pbkdf2-sha256$";
+const PBKDF2_SHA256_ROUNDS: u32 = 100_000;
+const PBKDF2_SHA256_ROUNDS_MAX: u32 = 10_000_000;
+const PBKDF2_SHA256_SALT_BYTES: usize = 16;
+const PBKDF2_SHA256_TAG_BYTES: usize = 32;
+
+/// Returns true when `value` already carries the PBKDF2-HMAC-SHA256 prefix.
+pub fn is_hashed_employee_pin(value: &str) -> bool {
+    value.starts_with(PBKDF2_SHA256_PREFIX)
+}
+
+fn parse_pbkdf2_sha256(stored: &str) -> std::result::Result<(u32, Vec<u8>, Vec<u8>), &'static str> {
+    let rest = stored
+        .strip_prefix(PBKDF2_SHA256_PREFIX)
+        .ok_or("Employee PIN hash must use PBKDF2-SHA256.")?;
+    let mut parts = rest.split('$');
+    let (Some(rounds_str), Some(salt_b64), Some(tag_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("Malformed employee PIN hash.");
+    };
+    if rounds_str.is_empty()
+        || !rounds_str.bytes().all(|b| b.is_ascii_digit())
+        || (rounds_str.len() > 1 && rounds_str.starts_with('0'))
+    {
+        return Err("Malformed employee PIN hash rounds.");
+    }
+    let rounds: u32 = rounds_str
+        .parse()
+        .map_err(|_| "Malformed employee PIN hash rounds.")?;
+    if !(1..=PBKDF2_SHA256_ROUNDS_MAX).contains(&rounds) {
+        return Err("Employee PIN hash rounds out of bounds.");
+    }
+    let salt = STANDARD_NO_PAD
+        .decode(salt_b64)
+        .map_err(|_| "Malformed employee PIN salt.")?;
+    if !(8..=64).contains(&salt.len()) {
+        return Err("Employee PIN salt length out of bounds.");
+    }
+    let tag = STANDARD_NO_PAD
+        .decode(tag_b64)
+        .map_err(|_| "Malformed employee PIN tag.")?;
+    if tag.len() != PBKDF2_SHA256_TAG_BYTES {
+        return Err("Employee PIN tag length must be 32 bytes.");
+    }
+    Ok((rounds, salt, tag))
+}
+
+/// Hash an employee POS PIN using PBKDF2-HMAC-SHA256 with a 16-byte OS CSPRNG salt.
+/// Values already formatted as `$pbkdf2-sha256$...` are validated and returned unchanged.
+pub fn hash_employee_pin(raw_pin: &str) -> std::result::Result<String, &'static str> {
+    let pin = raw_pin.trim();
+    if pin.is_empty() {
+        return Err("Employee PIN cannot be empty.");
+    }
+    if is_hashed_employee_pin(pin) {
+        parse_pbkdf2_sha256(pin)?;
+        return Ok(pin.to_owned());
+    }
+    let mut salt = [0u8; PBKDF2_SHA256_SALT_BYTES];
+    getrandom::fill(&mut salt).map_err(|_| "Failed to generate random salt for employee PIN.")?;
+    let mut tag = [0u8; PBKDF2_SHA256_TAG_BYTES];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(pin.as_bytes(), &salt, PBKDF2_SHA256_ROUNDS, &mut tag);
+    Ok(format!(
+        "{PBKDF2_SHA256_PREFIX}{PBKDF2_SHA256_ROUNDS}${}${}",
+        STANDARD_NO_PAD.encode(salt),
+        STANDARD_NO_PAD.encode(tag)
+    ))
+}
+
+/// Verify an employee PIN in constant time. Rejects unset, unhashed, or mismatched PINs.
+pub fn verify_employee_pin(
+    stored: Option<&str>,
+    input: &str,
+) -> std::result::Result<(), &'static str> {
+    let stored = stored
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or("Employee PIN is not set.")?;
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Invalid employee PIN.");
+    }
+    if !is_hashed_employee_pin(stored) {
+        return Err("Employee PIN must be hashed before verification.");
+    }
+    let (rounds, salt, expected_tag) =
+        parse_pbkdf2_sha256(stored).map_err(|_| "Invalid employee PIN.")?;
+    let mut actual_tag = [0u8; PBKDF2_SHA256_TAG_BYTES];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(input.as_bytes(), &salt, rounds, &mut actual_tag);
+    if bool::from(actual_tag.as_slice().ct_eq(&expected_tag)) {
+        Ok(())
+    } else {
+        Err("Invalid employee PIN.")
+    }
+}
+
+fn normalize_employee_pin_vals(vals: &mut RawVals) -> Result<()> {
+    let Some(cell) = vals.get("pin").cloned() else {
+        return Ok(());
+    };
+    match cell {
+        Cell::Null => {}
+        Cell::Str(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                vals.insert("pin".into(), Cell::Null);
+            } else if is_hashed_employee_pin(trimmed) {
+                parse_pbkdf2_sha256(trimmed).map_err(Error::user)?;
+                vals.insert("pin".into(), Cell::Str(trimmed.into()));
+            } else {
+                let hashed = hash_employee_pin(trimmed).map_err(Error::user)?;
+                vals.insert("pin".into(), Cell::Str(hashed.into()));
+            }
+        }
+        _ => {
+            return Err(Error::validation("Employee PIN must be text or empty."));
+        }
+    }
+    Ok(())
+}
 
 mod review;
 pub use review::{ReviewKind, reviewer_for};
@@ -612,7 +737,14 @@ pub struct HrEmployee {
         string = "Hourly Cost"
     )]
     pub hourly_cost: Decimal,
-    #[field(char, groups = "hr.group_hr_user", string = "PIN Code")]
+    #[field(
+        char,
+        size = 128,
+        copy = false,
+        secret = true,
+        groups = "hr.group_hr_user",
+        string = "PIN Code"
+    )]
     pub pin: Option<Arc<str>>,
     #[field(char, groups = "hr.group_hr_user", string = "Badge ID")]
     pub barcode: Option<Arc<str>>,
@@ -705,12 +837,26 @@ async fn archive_logins(tx: &mut Transaction, employees: &Records, vals: &RawVal
 #[methods(HrEmployee, addon = "hr")]
 impl HrEmployee {
     #[method(override)]
+    async fn create(
+        this: &RecordSet<HrEmployee>,
+        tx: &mut Transaction,
+        mut vals_list: Vec<RawVals>,
+        sup: Super,
+    ) -> Result<Records> {
+        for vals in &mut vals_list {
+            normalize_employee_pin_vals(vals)?;
+        }
+        sup.call(tx, this.as_records(), (vals_list,)).await
+    }
+
+    #[method(override)]
     async fn write(
         this: &RecordSet<HrEmployee>,
         tx: &mut Transaction,
-        vals: RawVals,
+        mut vals: RawVals,
         sup: Super,
     ) -> Result<()> {
+        normalize_employee_pin_vals(&mut vals)?;
         let reviewers = [
             "expense_reviewer_id",
             "leave_reviewer_id",
@@ -1432,4 +1578,42 @@ async fn read_employee_node(
         ("direct_sub_count".into(), Value::Int(direct_sub)),
     ]);
     Ok((Value::Map(Arc::new(map)), parent_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn employee_pin_hashing_and_verification() {
+        let hashed = hash_employee_pin("2580").expect("hash_employee_pin");
+        assert!(hashed.starts_with("$pbkdf2-sha256$100000$"));
+        assert!(verify_employee_pin(Some(&hashed), "2580").is_ok());
+        assert!(verify_employee_pin(Some(&hashed), " 2580 ").is_ok());
+        assert!(verify_employee_pin(Some(&hashed), "0000").is_err());
+        assert!(verify_employee_pin(Some(&hashed), "").is_err());
+        assert!(verify_employee_pin(Some("2580"), "2580").is_err());
+        assert!(verify_employee_pin(None, "2580").is_err());
+        assert_eq!(hash_employee_pin(&hashed).expect("idempotent hash"), hashed);
+    }
+
+    #[test]
+    fn employee_pin_normalization_cases() {
+        let mut plain = RawVals::new().set_cell("pin", Cell::Str(" 4321 ".into()));
+        normalize_employee_pin_vals(&mut plain).expect("hash plaintext");
+        let stored_hash = match plain.get("pin") {
+            Some(Cell::Str(s)) => s.clone(),
+            other => panic!("expected hashed string, got {other:?}"),
+        };
+        assert!(is_hashed_employee_pin(&stored_hash));
+        assert!(verify_employee_pin(Some(&stored_hash), "4321").is_ok());
+
+        let mut already_hashed = RawVals::new().set_cell("pin", Cell::Str(stored_hash.clone()));
+        normalize_employee_pin_vals(&mut already_hashed).expect("preserve valid hash");
+        assert_eq!(already_hashed.get("pin"), Some(&Cell::Str(stored_hash)));
+
+        let mut cleared = RawVals::new().set_cell("pin", Cell::Str("   ".into()));
+        normalize_employee_pin_vals(&mut cleared).expect("clear empty pin");
+        assert_eq!(cleared.get("pin"), Some(&Cell::Null));
+    }
 }

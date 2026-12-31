@@ -108,6 +108,8 @@ pub const LINKED: &[&str] = &[
     "mrp_valuation",
     "mrp_barcode",
     "mrp_reporting",
+    "sultan_pos_wallet",
+    "sultan_extensions",
 ];
 
 /// The reason for an addon that is only its manifest and its dependency declaration: offering it

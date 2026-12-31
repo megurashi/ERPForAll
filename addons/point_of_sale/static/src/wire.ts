@@ -265,6 +265,13 @@ function decodeReceiptBundle(raw: unknown): ReceiptBundle {
   };
 }
 
+export interface CatalogCategory {
+  readonly id: number;
+  readonly name: string;
+  readonly parent_id: number | null;
+  readonly sequence: number;
+}
+
 export interface CatalogProduct {
   readonly tracking?: "none" | "lot" | "serial";
   readonly bundle_unavailable?: string;
@@ -279,17 +286,51 @@ export interface CatalogProduct {
   readonly storable: boolean;
   readonly tax_ids: readonly number[];
   readonly taxes: readonly CatalogTaxDef[];
+  readonly pos_categ_ids?: readonly number[];
   readonly barcode: string | null;
   readonly prices: readonly CatalogPriceTier[];
 }
 
 export type PaymentMethodKind = "cash" | "bank" | "voucher";
 
+export interface SultanPosSettings {
+  readonly deposit_product_id?: number | null;
+  readonly its_show_remaining_wallet_balance?: boolean;
+  readonly its_hide_wallet_payment_line?: boolean;
+  readonly its_bypass_wallet_pin?: boolean;
+  readonly its_hide_close_register_cash_overview?: boolean;
+  readonly its_hide_close_register_non_cash_overview?: boolean;
+  readonly its_hide_close_register_non_cash?: boolean;
+  readonly its_hide_close_register_cash_copy?: boolean;
+  readonly its_hide_close_register_payment_delete?: boolean;
+  readonly its_merge_transactions_on_close?: boolean;
+  readonly its_enable_id_date_format?: boolean;
+  readonly its_hide_zero_taxes?: boolean;
+  readonly its_enable_custom_receipt_name?: boolean;
+  readonly its_custom_receipt_name?: string | null;
+  readonly its_hide_receipt_subtotal?: boolean;
+  readonly its_hide_receipt_qr_code?: boolean;
+  readonly its_env_mode?: "production" | "development";
+  readonly its_dev_wa_phone?: string | null;
+  readonly receipt_header?: string | null;
+  readonly receipt_footer?: string | null;
+  readonly company_name?: string | null;
+  readonly company_street?: string | null;
+  readonly company_street2?: string | null;
+  readonly company_city?: string | null;
+  readonly company_zip?: string | null;
+  readonly company_phone?: string | null;
+  readonly company_email?: string | null;
+  readonly company_website?: string | null;
+  readonly company_vat?: string | null;
+}
+
 export interface CatalogPaymentMethod {
   readonly id: number;
   readonly code: string;
   readonly name: string;
   readonly kind: PaymentMethodKind;
+  readonly is_wallet_journal?: boolean;
 }
 
 export type PromotionKind = "percent" | "fixed" | "buy" | "spend" | "member" | "payment";
@@ -354,8 +395,10 @@ export interface CatalogResponse {
   readonly products: readonly CatalogProduct[];
   readonly gift_products: readonly CatalogProduct[];
   readonly removed_product_ids: readonly number[];
+  readonly categories?: readonly CatalogCategory[];
   readonly payment_methods: readonly CatalogPaymentMethod[];
   readonly promotion: PromotionCatalogSnapshot;
+  readonly sultan_settings?: SultanPosSettings;
 }
 
 function decodeTaxDef(raw: unknown, label: string): CatalogTaxDef {
@@ -398,6 +441,13 @@ function decodeCatalogProduct(raw: unknown, label: string, requirePrices: boolea
   } else if (requirePrices) {
     fail(`Missing prices in ${label}.`);
   }
+  const rawPosCategIds = o["pos_categ_ids"];
+  const posCategIds =
+    rawPosCategIds === undefined || rawPosCategIds === null
+      ? undefined
+      : asArray(rawPosCategIds, `${label}.pos_categ_ids`, 128).map((c, i) =>
+          asPositiveId(c, `${label}.pos_categ_ids[${i}]`),
+        );
   return {
     product_id: asPositiveId(o["product_id"], `${label}.product_id`),
     name: asNonEmptyString(o["name"], `${label}.name`, 512),
@@ -409,6 +459,7 @@ function decodeCatalogProduct(raw: unknown, label: string, requirePrices: boolea
       : { qty_decimals: asNonNegativeInt(o["qty_decimals"], `${label}.qty_decimals`) }),
     tax_ids: taxIds,
     taxes,
+    ...(posCategIds === undefined ? {} : { pos_categ_ids: posCategIds }),
     barcode: asOptionalString(o["barcode"], `${label}.barcode`, 128),
     prices,
     ...(o["bundle_unavailable"] === undefined
@@ -425,7 +476,7 @@ function decodeCatalogProduct(raw: unknown, label: string, requirePrices: boolea
 }
 
 function decodePaymentMethod(raw: unknown, label: string): CatalogPaymentMethod {
-  const o = asObject(raw, label, ["id", "code", "name", "kind"]);
+  const o = asObject(raw, label, ["id", "code", "name", "kind", "is_wallet_journal"]);
   const kind = asString(o["kind"], `${label}.kind`, 32);
   if (kind !== "cash" && kind !== "bank" && kind !== "voucher") {
     fail(`Unsupported payment method kind "${kind}" in ${label}.`);
@@ -435,6 +486,9 @@ function decodePaymentMethod(raw: unknown, label: string): CatalogPaymentMethod 
     code: asNonEmptyString(o["code"], `${label}.code`, 96),
     name: asNonEmptyString(o["name"], `${label}.name`, 256),
     kind,
+    ...(o["is_wallet_journal"] !== undefined
+      ? { is_wallet_journal: asBoolean(o["is_wallet_journal"], `${label}.is_wallet_journal`) }
+      : {}),
   };
 }
 
@@ -478,6 +532,16 @@ function decodePromotionRule(raw: unknown, label: string): PromotionSnapshotRule
   };
 }
 
+function decodeCatalogCategory(raw: unknown, label: string): CatalogCategory {
+  const o = asObject(raw, label, ["id", "name", "parent_id", "sequence"]);
+  return {
+    id: asPositiveId(o["id"], `${label}.id`),
+    name: asNonEmptyString(o["name"], `${label}.name`, 256),
+    parent_id: asOptionalId(o["parent_id"], `${label}.parent_id`),
+    sequence: asInt(o["sequence"], `${label}.sequence`),
+  };
+}
+
 export function decodeCatalogResponse(raw: unknown): CatalogResponse {
   const o = asObject(raw, "catalog_v1", [
     "version",
@@ -490,8 +554,10 @@ export function decodeCatalogResponse(raw: unknown): CatalogResponse {
     "products",
     "gift_products",
     "removed_product_ids",
+    "categories",
     "payment_methods",
     "promotion",
+    "sultan_settings",
   ]);
   if (o["version"] !== 1 && o["version"] !== 2) fail(`Unsupported catalog version: ${String(o["version"])}.`);
   const rounding = asPositiveDecimalString(o["rounding"], "catalog_v1.rounding");
@@ -516,6 +582,13 @@ export function decodeCatalogResponse(raw: unknown): CatalogResponse {
     removed_product_ids: asArray(o["removed_product_ids"], "catalog_v1.removed_product_ids", 20_000).map((id, i) =>
       asPositiveId(id, `catalog_v1.removed_product_ids[${i}]`),
     ),
+    ...(o["categories"] !== undefined && o["categories"] !== null
+      ? {
+          categories: asArray(o["categories"], "catalog_v1.categories", 2_000).map((c, i) =>
+            decodeCatalogCategory(c, `catalog_v1.categories[${i}]`),
+          ),
+        }
+      : {}),
     payment_methods: asArray(o["payment_methods"], "catalog_v1.payment_methods", 128).map((m, i) =>
       decodePaymentMethod(m, `catalog_v1.payment_methods[${i}]`),
     ),
@@ -525,6 +598,9 @@ export function decodeCatalogResponse(raw: unknown): CatalogResponse {
       ...(typeof promoObj["date"] === "string" ? { date: promoObj["date"] } : {}),
       rules,
     },
+    ...(o["sultan_settings"] !== undefined && o["sultan_settings"] !== null
+      ? { sultan_settings: o["sultan_settings"] as SultanPosSettings }
+      : {}),
   };
 }
 
@@ -557,6 +633,7 @@ export interface CartPayloadInput {
   readonly invoice?: boolean;
   readonly catalog_id?: number | null;
   readonly expected_total?: string | null;
+  readonly wallet_pin?: string | null;
   readonly expected_cash_rounding?: string;
 }
 
@@ -630,6 +707,9 @@ export function encodeCartPayload(input: CartPayloadInput): string {
     const expected = asDecimalString(input.expected_total, "cart.expected_total");
     if (Decimal.parse(expected).isNegative()) fail("cart.expected_total must be nonnegative.");
     payload["expected_total"] = expected;
+  }
+  if (input.wallet_pin !== undefined && input.wallet_pin !== null && input.wallet_pin !== "") {
+    payload["wallet_pin"] = asString(input.wallet_pin, "cart.wallet_pin", 32);
   }
   if (input.expected_cash_rounding !== undefined) {
     payload["expected_cash_rounding"] = asDecimalString(input.expected_cash_rounding, "cart.expected_cash_rounding");
@@ -811,10 +891,20 @@ export interface SubmitResponse {
   readonly change: string;
   readonly cash_rounding?: string;
   readonly issued_voucher?: IssuedVoucher;
+  readonly remaining_wallet_balance?: string;
 }
 
 export function decodeSubmitResponse(raw: unknown): SubmitResponse {
-  const o = asObject(raw, "submit_v1", ["order_id", "receipt", "state", "total", "change", "cash_rounding", "issued_voucher"]);
+  const o = asObject(raw, "submit_v1", [
+    "order_id",
+    "receipt",
+    "state",
+    "total",
+    "change",
+    "cash_rounding",
+    "issued_voucher",
+    "remaining_wallet_balance",
+  ]);
   const state = asString(o["state"], "submit_v1.state", 32);
   if (state !== "paid" && state !== "refund" && state !== "review") {
     fail(`Unexpected receipt state "${state}".`);
@@ -835,6 +925,9 @@ export function decodeSubmitResponse(raw: unknown): SubmitResponse {
     change: asDecimalString(o["change"], "submit_v1.change"),
     ...(o["cash_rounding"] !== undefined ? { cash_rounding: asDecimalString(o["cash_rounding"], "submit_v1.cash_rounding") } : {}),
     ...(issued_voucher ? { issued_voucher } : {}),
+    ...(typeof o["remaining_wallet_balance"] === "string"
+      ? { remaining_wallet_balance: o["remaining_wallet_balance"] }
+      : {}),
   };
 }
 
@@ -851,6 +944,10 @@ export interface ReceiptResponse {
   readonly business_date: string;
   readonly rounding: string;
   readonly partner_id: number | null;
+  readonly partner_name?: string | null;
+  readonly created_at?: string | null;
+  readonly employee_id?: number | null;
+  readonly employee_name?: string | null;
   readonly lines: readonly QuotedLine[];
   readonly total: string;
   readonly signed_total: string;
@@ -868,6 +965,10 @@ export function decodeReceiptResponse(raw: unknown): ReceiptResponse {
   if (state !== "paid" && state !== "refund" && state !== "review") {
     fail(`Unexpected receipt state "${state}".`);
   }
+  const partner_name = o["partner_name"] !== undefined ? asOptionalString(o["partner_name"], "receipt_v1.partner_name", 256) : undefined;
+  const created_at = o["created_at"] !== undefined ? asOptionalString(o["created_at"], "receipt_v1.created_at", 64) : undefined;
+  const employee_id = o["employee_id"] !== undefined ? asOptionalId(o["employee_id"], "receipt_v1.employee_id") : undefined;
+  const employee_name = o["employee_name"] !== undefined ? asOptionalString(o["employee_name"], "receipt_v1.employee_name", 256) : undefined;
   return {
     order_id: asPositiveId(o["order_id"], "receipt_v1.order_id"),
     receipt: asNonEmptyString(o["receipt"], "receipt_v1.receipt", 256),
@@ -876,6 +977,10 @@ export function decodeReceiptResponse(raw: unknown): ReceiptResponse {
     business_date: asIsoDate(o["business_date"], "receipt_v1.business_date"),
     rounding: asPositiveDecimalString(o["rounding"], "receipt_v1.rounding"),
     partner_id: asOptionalId(o["partner_id"], "receipt_v1.partner_id"),
+    ...(partner_name !== undefined ? { partner_name } : {}),
+    ...(created_at !== undefined ? { created_at } : {}),
+    ...(employee_id !== undefined ? { employee_id } : {}),
+    ...(employee_name !== undefined ? { employee_name } : {}),
     lines: asArray(o["lines"], "receipt_v1.lines", 512).map((l, i) => decodeQuotedLine(l, `receipt_v1.lines[${i}]`)),
     total: asDecimalString(o["total"], "receipt_v1.total"),
     signed_total: asDecimalString(o["signed_total"], "receipt_v1.signed_total"),
@@ -961,6 +1066,7 @@ export function encodeRefundPayload(input: RefundPayloadInput): string {
 export type RegisterEventType =
   | "shift.opened"
   | "shift.closed"
+  | "cashier.switched"
   | "cash.moved"
   | "receipt.paid"
   | "receipt.refunded"
@@ -969,6 +1075,7 @@ export type RegisterEventType =
 const REGISTER_EVENT_TYPES: ReadonlySet<string> = new Set([
   "shift.opened",
   "shift.closed",
+  "cashier.switched",
   "cash.moved",
   "receipt.paid",
   "receipt.refunded",
