@@ -13,6 +13,14 @@
       <menuitem id="menu_tenders" name="Payments" sequence="2" action="payment_window" />
       <menuitem id="menu_cash" name="Cash Movements" sequence="3" action="cash_window" />
       <menuitem id="menu_review" name="Late Receipts" sequence="4" action="review_window" groups="point_of_sale.group_manager" />
+      <menuitem id="menu_customers" name="Customers" sequence="5" action="customer_window" />
+    </menuitem>
+    <menuitem id="menu_products" name="Products" sequence="10">
+      <menuitem id="menu_product_templates" name="Products" sequence="0" action="product.product_template_action" />
+      <menuitem id="menu_product_variants" name="Product Variants" sequence="1" action="product.product_product_action" />
+      <menuitem id="menu_product_pricelists" name="Pricelists" sequence="2" action="product.product_pricelist_action2" />
+      <menuitem id="menu_products_pos_categories" name="POS Categories" sequence="3" action="pos_category_window" groups="point_of_sale.group_manager" />
+      <menuitem id="menu_product_categories" name="Product Categories" sequence="4" action="product.product_category_action_form" groups="point_of_sale.group_manager" />
     </menuitem>
     <menuitem id="menu_promotions" name="Promotions" sequence="20" groups="point_of_sale.group_manager">
       <menuitem id="menu_campaign" name="Campaigns" sequence="0" action="promotion.campaign_window" />
@@ -139,6 +147,27 @@
   </record>
   <record id="menu_pos_categories" model="ir.ui.menu">
     <field name="web_icon">lucide:folder-tree</field>
+  </record>
+  <record id="menu_customers" model="ir.ui.menu">
+    <field name="web_icon">lucide:users</field>
+  </record>
+  <record id="menu_products" model="ir.ui.menu">
+    <field name="web_icon">lucide:package</field>
+  </record>
+  <record id="menu_product_templates" model="ir.ui.menu">
+    <field name="web_icon">lucide:package</field>
+  </record>
+  <record id="menu_product_variants" model="ir.ui.menu">
+    <field name="web_icon">lucide:boxes</field>
+  </record>
+  <record id="menu_product_pricelists" model="ir.ui.menu">
+    <field name="web_icon">lucide:badge-dollar-sign</field>
+  </record>
+  <record id="menu_products_pos_categories" model="ir.ui.menu">
+    <field name="web_icon">lucide:folder-tree</field>
+  </record>
+  <record id="menu_product_categories" model="ir.ui.menu">
+    <field name="web_icon">lucide:folder</field>
   </record>
   <record id="menu_usage_report" model="ir.ui.menu"><field name="web_icon">lucide:tags</field></record>
 </erp>

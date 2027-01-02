@@ -718,6 +718,11 @@
       </form>
     </field>
   </record>
+  <record id="customer_window" model="ir.actions.act_window">
+    <field name="name">Customers</field>
+    <field name="res_model">res.partner</field>
+    <field name="view_mode">list,form</field>
+  </record>
   <record id="pos_category_window" model="ir.actions.act_window">
     <field name="group_ids" eval="[(4, ref('point_of_sale.group_manager'), 0)]"/>
     <field name="name">POS Categories</field>
