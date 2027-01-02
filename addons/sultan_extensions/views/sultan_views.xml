@@ -522,4 +522,37 @@
     groups="base.group_system"
     sequence="52"
   />
+  <menuitem
+    id="menu_account_customers_products"
+    name="Products"
+    parent="account.menu_finance_receivables"
+    action="product.product_template_action"
+    groups="account.group_account_readonly"
+    sequence="28"
+  />
+  <menuitem
+    id="menu_account_vendors_purchase_orders"
+    name="Purchase Orders"
+    parent="account.menu_finance_payables"
+    action="purchase.purchase_form_action"
+    groups="purchase.group_purchase_user"
+    sequence="12"
+  />
+  <menuitem
+    id="menu_account_vendors_products"
+    name="Products"
+    parent="account.menu_finance_payables"
+    action="product.product_template_action"
+    groups="account.group_account_readonly"
+    sequence="28"
+  />
+  <record id="menu_account_customers_products" model="ir.ui.menu">
+    <field name="web_icon">lucide:package</field>
+  </record>
+  <record id="menu_account_vendors_purchase_orders" model="ir.ui.menu">
+    <field name="web_icon">lucide:shopping-bag</field>
+  </record>
+  <record id="menu_account_vendors_products" model="ir.ui.menu">
+    <field name="web_icon">lucide:package</field>
+  </record>
 </erp>
